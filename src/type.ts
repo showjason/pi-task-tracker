@@ -42,16 +42,9 @@ export interface SummaryJob {
     endEntryId: string
     session: Pick<ExtensionContext["sessionManager"], "getEntry">
     resolve?: (success: boolean) => void
-    goal?: string
-    nextAction?: string | null
-    blocker?: string | null
-    expectedRevision?: number
-    lastSummarizedEntryId?: string
-    currentSummary?: string | null
-    entries?: SessionEntry[]
 }
 
-export type PreparedSummaryJob = SummaryJob & {
+export interface PreparedSummaryJob extends SummaryJob {
     goal: string
     nextAction: string | null
     blocker: string | null
@@ -61,9 +54,7 @@ export type PreparedSummaryJob = SummaryJob & {
     entries: SessionEntry[]
 }
 
-export interface RuntimeTrackingState {
-    currentTurnCount: number
-    lastSummarizedEntryId: string | null
-    currentIntervalMin: number
-    nextCheckAt: string
-}
+/** Reasons that run directly during session shutdown instead of through the queue. */
+export type ShutdownSummaryReason = Extract<SummaryReason, "fork" | "switch" | "quit">
+
+export type TreeFlushOutcome = "ok" | "failed" | "timed_out" | "aborted"

@@ -1,39 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import {
-    type Harness,
-    assistantEntry,
-    branchFixture,
-    createFakeContext,
-    createFakeSessionManager,
-    createHarness,
-} from "./helpers.ts"
+import { type Harness, createFakeContext, createHarness, createLogger, createTreeSession } from "./helpers.ts"
 
 // This file must NOT statically import tracker.ts: vi.doMock of the gate only
 // affects a freshly imported module, and a static import would cache the real
 // one (with the real, network-bound gateChecker) for the whole file.
 
-describe("Tracker gate integration", () => {
+describe("runPreparedJob gate integration", () => {
     let harness: Harness
-
-    /** Load a Tracker class whose gate module is mocked to `gateChecker`. */
-    async function loadGatedTracker(gateChecker: ReturnType<typeof vi.fn>) {
-        vi.doMock("../src/gate.ts", () => ({ gateChecker }))
-        const module = await import("../src/tracker.ts")
-        return module
-    }
-
-    function seedBoundSession(branch: ReturnType<typeof branchFixture>, baseline: string) {
-        harness.taskManager.createTask({ title: "deploy-api", goal: "ship it" })
-        harness.taskManager.bindTask(
-            { sessionId: "session-1", title: "deploy-api" },
-            { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: baseline },
-        )
-        return createFakeSessionManager({ sessionFile: "/sessions/s1.jsonl", branch })
-    }
-
-    function settledBranch(...texts: string[]) {
-        return [...branchFixture(...texts), assistantEntry("final answer")]
-    }
 
     beforeEach(() => {
         harness = createHarness()
@@ -41,44 +14,109 @@ describe("Tracker gate integration", () => {
 
     afterEach(() => {
         harness.cleanup()
+        vi.doUnmock("../src/gate.ts")
     })
 
-    async function runPreparedJob(gateChecker: ReturnType<typeof vi.fn>) {
-        const tracker = await loadGatedTracker(gateChecker)
-        const branch = settledBranch("q1", "a1")
-        const session = seedBoundSession(branch, branch[0]!.id)
-        const job = tracker.createSummaryJob(harness.taskManager, session, "turn")!
-        const preparedJob = tracker.prepareSummaryJob(harness.taskManager, job)!
+    /** Load tracker.ts with its gate mocked and run one prepared job that holds a message. */
+    async function run(gateChecker: ReturnType<typeof vi.fn>, useGate: boolean) {
+        vi.doMock("../src/gate.ts", () => ({ gateChecker }))
+        const tracker = await import("../src/tracker.ts")
+        const { session, user, assistant } = createTreeSession()
+        const baseline = user("start")
+        harness.taskManager.createTask({ title: "deploy-api", goal: "ship it" })
+        harness.taskManager.bindTask(
+            { sessionId: session.getSessionId(), title: "deploy-api" },
+            { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: baseline },
+        )
+        const end = assistant("reply")
+        const prepared = tracker.prepareSummaryJob(
+            harness.taskManager,
+            tracker.createSummaryJob(harness.taskManager, session, "turn")!,
+        )!
         const summarizer = { runSummaryAgent: vi.fn() }
         const taskBefore = harness.taskManager.getTask("deploy-api")
+        const log = createLogger()
 
-        await tracker.runPreparedJob(harness.taskManager, summarizer as never, preparedJob, true, {} as never)
-        return { branch, summarizer, taskBefore }
+        await tracker.runPreparedJob(harness.taskManager, summarizer as never, prepared, { useGate }, log)
+
+        return {
+            prepared,
+            summarizer,
+            taskBefore,
+            log,
+            watermark: () => harness.taskManager.getActiveBinding(session.getSessionId())!.lastSummarizedEntryId,
+            baseline,
+            end,
+        }
     }
 
     it("runs the summary agent when the gate approves", async () => {
         const gateChecker = vi.fn().mockResolvedValue(true)
-        const { summarizer } = await runPreparedJob(gateChecker)
 
-        expect(gateChecker).toHaveBeenCalledTimes(1)
+        const { summarizer, prepared, baseline, watermark } = await run(gateChecker, true)
+
+        expect(gateChecker).toHaveBeenCalledWith(prepared)
         expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)
+        expect(watermark()).toBe(baseline)
     })
 
     it("advances the watermark without updating the task when the gate rejects", async () => {
         const gateChecker = vi.fn().mockResolvedValue(false)
-        const { branch, summarizer, taskBefore } = await runPreparedJob(gateChecker)
+
+        const { summarizer, taskBefore, watermark, end, log } = await run(gateChecker, true)
 
         expect(gateChecker).toHaveBeenCalledTimes(1)
         expect(summarizer.runSummaryAgent).not.toHaveBeenCalled()
         expect(harness.taskManager.getTask("deploy-api")).toEqual(taskBefore)
-        expect(harness.taskManager.getActiveBinding("session-1")!.lastSummarizedEntryId).toBe(branch.at(-1)!.id)
+        expect(watermark()).toBe(end)
+        expect(log.info).toHaveBeenCalledWith("summary_job_skipped_by_gate")
     })
 
-    it("still enqueues when the gate throws (fail-open)", async () => {
+    it("still runs the summary agent when the gate throws (fail-open)", async () => {
         const gateChecker = vi.fn().mockRejectedValue(new Error("network down"))
-        const { summarizer } = await runPreparedJob(gateChecker)
+
+        const { summarizer, watermark, baseline } = await run(gateChecker, true)
 
         expect(gateChecker).toHaveBeenCalledTimes(1)
+        expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)
+        expect(watermark()).toBe(baseline)
+    })
+
+    it("does not consult the gate when it is disabled", async () => {
+        const gateChecker = vi.fn().mockResolvedValue(false)
+
+        const { summarizer } = await run(gateChecker, false)
+
+        expect(gateChecker).not.toHaveBeenCalled()
+        expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)
+    })
+
+    it("never consults the gate for the final shutdown run", async () => {
+        const gateChecker = vi.fn().mockResolvedValue(false)
+        vi.doMock("../src/gate.ts", () => ({ gateChecker }))
+        const { Tracker, JobQueue } = await import("../src/tracker.ts")
+        const { session, user, assistant } = createTreeSession()
+        const baseline = user("start")
+        harness.taskManager.createTask({ title: "deploy-api", goal: "ship it" })
+        harness.taskManager.bindTask(
+            { sessionId: session.getSessionId(), title: "deploy-api" },
+            { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: baseline },
+        )
+        assistant("reply")
+        const summarizer = { runSummaryAgent: vi.fn() }
+        const tracker = new Tracker({
+            taskManager: harness.taskManager,
+            jobQueue: new JobQueue(),
+            summarizer: summarizer as never,
+            turnsThreshold: 1,
+            initialIntervalMin: 30,
+            maxIntervalMin: 120,
+            treeTimeoutMs: 1000,
+        })
+
+        await tracker.flushOnShutdown(createFakeContext(session), "quit", 1000)
+
+        expect(gateChecker).not.toHaveBeenCalled()
         expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)
     })
 })

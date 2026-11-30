@@ -1,4 +1,4 @@
-import type { PreparedSummaryJob, SummaryJob, SummaryReason } from "./type.ts"
+import type { PreparedSummaryJob, ShutdownSummaryReason, SummaryJob, SummaryReason, TreeFlushOutcome } from "./type.ts"
 import type { TaskManager } from "./sqlite.ts"
 import type { Summarizer } from "./summary.ts"
 import { trackerLogger, summaryLogger } from "./logger.ts"
@@ -62,8 +62,15 @@ export interface TrackerRuntimeOptions {
     turnsThreshold: number
     initialIntervalMin: number
     maxIntervalMin: number
-    useGate: boolean
+    treeTimeoutMs: number
 }
+
+export interface RunJobOptions {
+    useGate: boolean
+    timeoutMs?: number
+}
+
+type QueuedSummaryReason = Extract<SummaryReason, "turn" | "timer">
 
 export class Tracker {
     private readonly options: TrackerRuntimeOptions
@@ -90,11 +97,11 @@ export class Tracker {
         }
     }
 
-    async onAgentStart(ctx: ExtensionContext): Promise<void> {
+    onAgentStart(ctx: ExtensionContext): void {
         trackerLogger.debug("agent_turn_started", { sessionId: ctx.sessionManager.getSessionId() })
     }
 
-    async onAgentSettled(ctx: ExtensionContext): Promise<void> {
+    onAgentSettled(ctx: ExtensionContext): void {
         if (hasCompletedAssistantTurn(ctx)) {
             trackerLogger.debug("agent_turn_completed", { sessionId: ctx.sessionManager.getSessionId() })
             this.turnCount++
@@ -105,46 +112,57 @@ export class Tracker {
             turnCount: this.turnCount,
             threshold: this.options.turnsThreshold,
         })
-        await this.enqueueSummary(ctx.sessionManager, "turn")
+        this.enqueueSummary(ctx.sessionManager, "turn")
         this.turnCount = 0
     }
 
-    async flush(ctx: ExtensionContext, reason: SummaryReason): Promise<boolean> {
-        if (reason === "quit") {
-            const job = createSummaryJob(this.options.taskManager, ctx.sessionManager, reason)
-            if (job === undefined) {
-                this.turnCount = 0
-                return true
-            }
-            const log = summaryLogger.child({ sessionId: job.sessionId, endEntryId: job.endEntryId })
-            try {
-                const preparedJob = prepareSummaryJob(this.options.taskManager, job)
-                if (preparedJob !== undefined) {
-                    await runPreparedJob(this.options.taskManager, this.options.summarizer, preparedJob, false, log)
-                }
-                return true
-            } catch (error) {
-                summaryLogger.error("summary_job_failed", {
-                    reason,
-                    error: String(error),
-                })
-                return false
-            } finally {
-                this.turnCount = 0
-            }
+    /**
+     * Summarize the branch the user is leaving and wait for the result, so
+     * /tree can be cancelled when the old branch could not be recorded. A
+     * pending job is left in the queue after a timeout or abort; a retry
+     * finds the work already done.
+     */
+    async flushTree(ctx: ExtensionContext, signal?: AbortSignal): Promise<TreeFlushOutcome> {
+        if (signal?.aborted) return "aborted"
+        try {
+            const job = createSummaryJob(this.options.taskManager, ctx.sessionManager, "tree")
+            const outcome = job === undefined ? "ok" : await this.waitForTreeJob(job, signal)
+            if (outcome === "ok") this.turnCount = 0
+            else summaryLogger.warn("summary_tree_flush_failed", { outcome, endEntryId: job?.endEntryId })
+            return outcome
+        } catch (error) {
+            summaryLogger.error("summary_tree_flush_failed", { outcome: "failed", error: String(error) })
+            return "failed"
         }
-        if (reason === "tree") {
+    }
+
+    /**
+     * Run the last increment directly during session shutdown. The caller
+     * owns the deadline; a non-positive `timeoutMs` skips the agent run and
+     * leaves the increment for the next session start.
+     */
+    async flushOnShutdown(ctx: ExtensionContext, reason: ShutdownSummaryReason, timeoutMs: number): Promise<boolean> {
+        try {
             const job = createSummaryJob(this.options.taskManager, ctx.sessionManager, reason)
             if (job === undefined) return true
+            const log = summaryLogger.child({ sessionId: job.sessionId, endEntryId: job.endEntryId })
+            const preparedJob = prepareSummaryJob(this.options.taskManager, job)
+            if (preparedJob !== undefined) {
+                await runPreparedJob(
+                    this.options.taskManager,
+                    this.options.summarizer,
+                    preparedJob,
+                    { useGate: false, timeoutMs },
+                    log,
+                )
+            }
+            return true
+        } catch (error) {
+            summaryLogger.error("summary_job_failed", { reason, error: String(error) })
+            return false
+        } finally {
             this.turnCount = 0
-            return new Promise<boolean>((resolve) => {
-                job.resolve = resolve
-                if (!this.options.jobQueue.enqueue(job)) resolve(false)
-            })
         }
-        const enqueued = await this.enqueueSummary(ctx.sessionManager, reason)
-        this.turnCount = 0
-        return enqueued
     }
 
     shutDown(): void {
@@ -152,7 +170,7 @@ export class Tracker {
         trackerLogger.info("session_shutdown", { sessionId: this.sessionId })
     }
 
-    private async onTimer(session: ReadonlySessionManager): Promise<void> {
+    private onTimer(session: ReadonlySessionManager): void {
         const fireAt = new Date()
         trackerLogger.debug("summary_timer_fired", {
             sessionId: session.getSessionId(),
@@ -161,7 +179,7 @@ export class Tracker {
             intervalMin: this.intervalMin,
             delayMs: this.nextTimerAt ? fireAt.getTime() - this.nextTimerAt.getTime() : undefined,
         })
-        const enqueued = await this.enqueueSummary(session, "timer")
+        const enqueued = this.enqueueSummary(session, "timer")
         this.intervalMin = enqueued ? this.intervalMin : Math.min(this.intervalMin * 2, this.options.maxIntervalMin)
         this.turnCount = enqueued ? 0 : this.turnCount
         this.scheduleTimer(session)
@@ -174,25 +192,41 @@ export class Tracker {
             intervalMin: this.intervalMin,
             fireAt: this.nextTimerAt.toISOString(),
         })
-        this.timer = setTimeout(() => void this.onTimer(session), this.intervalMin * 60 * 1000)
+        this.timer = setTimeout(() => this.onTimer(session), this.intervalMin * 60 * 1000)
     }
 
-    private async enqueueSummary(sessionManager: ReadonlySessionManager, reason: SummaryReason): Promise<boolean> {
+    private enqueueSummary(sessionManager: ReadonlySessionManager, reason: QueuedSummaryReason): boolean {
         const sessionId = sessionManager.getSessionId()
-        const job = createSummaryJob(this.options.taskManager, sessionManager, reason)
-        if (job === undefined) return false
-        summaryLogger.info("summary_job_created", {
-            sessionId,
-            reason,
-            endEntryId: job.endEntryId,
-        })
-        const enqueued = this.options.jobQueue.enqueue(job)
-        if (enqueued) {
-            summaryLogger.info("summary_job_enqueued", { sessionId, endEntryId: job.endEntryId, reason })
-        } else {
-            summaryLogger.debug("summary_job_duplicate", { sessionId, endEntryId: job.endEntryId })
+        try {
+            const job = createSummaryJob(this.options.taskManager, sessionManager, reason)
+            if (job === undefined) return false
+            summaryLogger.info("summary_job_created", { sessionId, reason, endEntryId: job.endEntryId })
+            const enqueued = this.options.jobQueue.enqueue(job)
+            if (enqueued) {
+                summaryLogger.info("summary_job_enqueued", { sessionId, endEntryId: job.endEntryId, reason })
+            } else {
+                summaryLogger.debug("summary_job_duplicate", { sessionId, endEntryId: job.endEntryId })
+            }
+            return enqueued
+        } catch (error) {
+            summaryLogger.error("summary_job_failed", { reason, error: String(error) })
+            return false
         }
-        return enqueued
+    }
+
+    private waitForTreeJob(job: SummaryJob, signal: AbortSignal | undefined): Promise<TreeFlushOutcome> {
+        return new Promise((resolve) => {
+            const finish = (outcome: TreeFlushOutcome) => {
+                clearTimeout(timer)
+                signal?.removeEventListener("abort", onAbort)
+                resolve(outcome)
+            }
+            const onAbort = () => finish("aborted")
+            const timer = setTimeout(() => finish("timed_out"), this.options.treeTimeoutMs)
+            signal?.addEventListener("abort", onAbort, { once: true })
+            job.resolve = (success) => finish(success ? "ok" : "failed")
+            if (!this.options.jobQueue.enqueue(job)) finish("failed")
+        })
     }
 }
 
@@ -207,13 +241,24 @@ export function createSummaryJob(
     session: SummarySession,
     summaryReason: SummaryReason,
 ): SummaryJob | undefined {
-    const binding = taskManager.getActiveBinding(session.getSessionId())
-    if (binding === undefined) return undefined
+    const sessionId = session.getSessionId()
+    const binding = taskManager.getActiveBinding(sessionId)
+    if (binding === undefined) {
+        summaryLogger.debug("summary_noop", { sessionId, reason: summaryReason, cause: "no_binding" })
+        return undefined
+    }
+    const endEntryId = session.getLeafId() ?? ""
+    // Skip jobs that cannot have work, so an idle session creates no job and the timer backs off.
+    const increment = getSummaryIncrement(endEntryId, binding.lastSummarizedEntryId, (id) => session.getEntry(id))
+    if (increment.length === 0) {
+        summaryLogger.debug("summary_noop", { sessionId, reason: summaryReason, cause: "no_increment" })
+        return undefined
+    }
     return {
         sessionId: binding.sessionId,
         taskTitle: binding.taskTitle,
         summaryReason,
-        endEntryId: session.getLeafId() ?? "",
+        endEntryId,
         session,
     }
 }
@@ -229,7 +274,8 @@ export function prepareSummaryJob(taskManager: TaskManager, job: SummaryJob): Pr
     )
     if (increment.length === 0) return undefined
 
-    return Object.assign(job, {
+    return {
+        ...job,
         goal: task.goal,
         nextAction: task.nextAction,
         blocker: task.blocker,
@@ -237,7 +283,7 @@ export function prepareSummaryJob(taskManager: TaskManager, job: SummaryJob): Pr
         lastSummarizedEntryId: binding.lastSummarizedEntryId,
         currentSummary: task.summary,
         entries: getSummaryMessages(increment),
-    }) as PreparedSummaryJob
+    }
 }
 
 export function getSummaryIncrement(
@@ -278,14 +324,19 @@ export async function runPreparedJob(
     taskManager: TaskManager,
     summarizer: Summarizer,
     job: PreparedSummaryJob,
-    useGate: boolean,
+    options: RunJobOptions,
     log: ReturnType<typeof summaryLogger.child>,
 ): Promise<void> {
-    if (job.entries.length === 0 || (useGate && !(await gate(job)))) {
+    if (job.entries.length === 0) {
         advanceWatermark(taskManager, job)
         return
     }
-    await summarizer.runSummaryAgent(job, log)
+    if (options.useGate && !(await gate(job))) {
+        log.info("summary_job_skipped_by_gate")
+        advanceWatermark(taskManager, job)
+        return
+    }
+    await summarizer.runSummaryAgent(job, log, options.timeoutMs)
 }
 
 function getBranch(endEntryId: string, getEntry: (id: string) => SessionEntry | undefined): SessionEntry[] {
@@ -311,6 +362,11 @@ function advanceWatermark(taskManager: TaskManager, job: PreparedSummaryJob): vo
         patch: {},
     })
     if (!applied) throw new Error("Failed to advance summary watermark")
+    summaryLogger.info("summary_db_applied", {
+        sessionId: job.sessionId,
+        endEntryId: job.endEntryId,
+        shouldUpdateTask: false,
+    })
 }
 
 async function gate(job: PreparedSummaryJob): Promise<boolean> {

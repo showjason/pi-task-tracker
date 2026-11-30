@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, SessionShutdownEvent } from "@earendil-works/pi-coding-agent"
+import type { ShutdownSummaryReason, TreeFlushOutcome } from "./src/type.ts"
 import { getConfigWarnings, trackerConfig } from "./src/config.ts"
 import { trackerLogger } from "./src/logger.ts"
 import { TaskManager, openDatabase } from "./src/sqlite.ts"
@@ -7,6 +8,19 @@ import { JobQueue, Tracker } from "./src/tracker.ts"
 import registerBindTaskTool from "./src/tools/bind-task.ts"
 import registerCreateTaskTool from "./src/tools/create-task.ts"
 import registerTaskListCommand from "./src/commands/tasks.ts"
+
+const SHUTDOWN_SUMMARY_REASONS: Record<SessionShutdownEvent["reason"], ShutdownSummaryReason> = {
+    quit: "quit",
+    reload: "quit",
+    new: "switch",
+    resume: "switch",
+    fork: "fork",
+}
+
+const TREE_CANCEL_MESSAGES: Record<Exclude<TreeFlushOutcome, "ok" | "aborted">, string> = {
+    failed: "Tree navigation cancelled: the task summary failed. See the tracker log, then try again.",
+    timed_out: "Tree navigation cancelled: the task summary did not finish in time. Try again later.",
+}
 
 export default function (pi: ExtensionAPI) {
     const configWarnings = getConfigWarnings()
@@ -45,7 +59,7 @@ export default function (pi: ExtensionAPI) {
         turnsThreshold: trackerConfig.turnsThreshold,
         initialIntervalMin: trackerConfig.initialIntervalMin,
         maxIntervalMin: trackerConfig.maxIntervalMin,
-        useGate: trackerConfig.useGate,
+        treeTimeoutMs: trackerConfig.summaryTimeoutMs,
     })
 
     pi.on("session_start", async (_event, ctx) => {
@@ -60,23 +74,20 @@ export default function (pi: ExtensionAPI) {
         tracker.onAgentSettled(ctx)
     })
 
-    pi.on("session_before_tree", async (_event, ctx) => {
-        const success = await tracker.flush(ctx, "tree")
-        if (!success) return { cancel: true }
+    pi.on("session_before_tree", async (event, ctx) => {
+        const outcome = await tracker.flushTree(ctx, event.signal)
+        if (outcome === "ok") return
+        if (outcome !== "aborted" && ctx.hasUI) ctx.ui.notify(TREE_CANCEL_MESSAGES[outcome], "warning")
+        return { cancel: true }
     })
 
-    pi.on("session_before_fork", async (_event, ctx) => {
-        tracker.flush(ctx, "fork")
-    })
-
-    pi.on("session_before_switch", async (_event, ctx) => {
-        tracker.flush(ctx, "switch")
-    })
-
-    pi.on("session_shutdown", async (_event, ctx) => {
+    // Pi replaces the session after this event, so the last increment runs here.
+    // One deadline covers both waiting for the running job and the final run.
+    pi.on("session_shutdown", async (event, ctx) => {
+        const deadline = Date.now() + trackerConfig.summaryTimeoutMs
         tracker.shutDown()
         await summarizer.stopAndWait(trackerConfig.summaryTimeoutMs)
-        await tracker.flush(ctx, "quit")
+        await tracker.flushOnShutdown(ctx, SHUTDOWN_SUMMARY_REASONS[event.reason], deadline - Date.now())
     })
 }
 

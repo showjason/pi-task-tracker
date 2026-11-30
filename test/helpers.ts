@@ -1,3 +1,4 @@
+import { vi } from "vitest"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,7 +9,9 @@ import type {
     ExtensionCommandContext,
     SessionEntry,
 } from "@earendil-works/pi-coding-agent"
+import { SessionManager } from "@earendil-works/pi-coding-agent"
 import { initSchema, TaskManager } from "../src/sqlite.ts"
+import type { SummaryLogger } from "../src/logger.ts"
 
 // ---------------------------------------------------------------------------
 // Harness: real SQLite in a temp dir (pi style: beforeEach temp dir + cleanup)
@@ -49,7 +52,7 @@ export interface FakeApi {
     commands: Map<string, CommandHandler>
     tools: Map<string, { name: string }>
     appendedEntries: Array<{ customType: string; data: unknown }>
-    emit(event: string, ctx: ExtensionContext): Promise<unknown[]>
+    emit(event: string, ctx: ExtensionContext, payload?: Record<string, unknown>): Promise<unknown[]>
     runCommand(name: string, args: string, ctx: ExtensionCommandContext): Promise<unknown>
 }
 
@@ -82,9 +85,9 @@ export function createFakeApi(): FakeApi {
         commands,
         tools,
         appendedEntries,
-        async emit(event: string, ctx: ExtensionContext) {
+        async emit(event: string, ctx: ExtensionContext, payload: Record<string, unknown> = {}) {
             const list = handlers.get(event) ?? []
-            return Promise.all(list.map((handler) => handler({ type: event } as never, ctx)))
+            return Promise.all(list.map((handler) => handler({ type: event, ...payload } as never, ctx)))
         },
         async runCommand(name: string, args: string, ctx: ExtensionCommandContext) {
             const handler = commands.get(name)
@@ -125,7 +128,7 @@ export function createFakeSessionManager(options: FakeSessionManagerOptions = {}
 }
 
 export function createFakeContext(
-    sessionManager: ReturnType<typeof createFakeSessionManager>,
+    sessionManager: ReturnType<typeof createFakeSessionManager> | SessionManager,
     options: { hasUI?: boolean; mode?: "tui" | "print" | "rpc" } = {},
 ): ExtensionContext {
     const hasUI = options.hasUI ?? false
@@ -142,6 +145,55 @@ export function createFakeContext(
         cwd: "/tmp/project",
         sessionManager,
     } as unknown as ExtensionContext
+}
+
+export function createLogger(): SummaryLogger {
+    return {
+        error: vi.fn(),
+        warn: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn(),
+        child: vi.fn(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real in-memory Pi session: use it where tree shape (branches, roots) matters.
+// ---------------------------------------------------------------------------
+
+export function createTreeSession() {
+    const session = SessionManager.inMemory("/tmp/project")
+    return {
+        session,
+        user: (text: string): string => session.appendMessage({ role: "user", content: text, timestamp: Date.now() }),
+        assistant: (text: string): string =>
+            session.appendMessage({
+                role: "assistant",
+                content: [{ type: "text", text }],
+                api: "anthropic-messages",
+                provider: "anthropic",
+                model: "test",
+                usage: {
+                    input: 1,
+                    output: 1,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    totalTokens: 2,
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                stopReason: "stop",
+                timestamp: Date.now(),
+            }),
+    }
+}
+
+/** Text of a user/assistant entry, for readable increment assertions. */
+export function entryText(entry: SessionEntry): string {
+    if (entry.type !== "message" || !("content" in entry.message)) return entry.type
+    const content = entry.message.content
+    if (typeof content === "string") return content
+    const first = content[0]
+    return first !== undefined && first.type === "text" ? first.text : ""
 }
 
 // ---------------------------------------------------------------------------

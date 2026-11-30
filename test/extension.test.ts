@@ -1,24 +1,18 @@
+import { EventEmitter } from "node:events"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DatabaseSync } from "node:sqlite"
-import { afterEach, beforeEach, beforeAll, describe, expect, it, vi } from "vitest"
-import { initSchema, TaskManager } from "../src/sqlite.ts"
-import { prepareSummaryJob, type JobQueue } from "../src/tracker.ts"
-import type { SummaryJob } from "../src/type.ts"
-import {
-    type FakeApi,
-    assistantEntry,
-    branchFixture,
-    createFakeApi,
-    createFakeContext,
-    createFakeSessionManager,
-    userEntry,
-} from "./helpers.ts"
+import { PassThrough } from "node:stream"
+import type { ChildProcess } from "node:child_process"
+import type { DatabaseSync } from "node:sqlite"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import { openDatabase, TaskManager } from "../src/sqlite.ts"
+import { createFakeApi, createFakeContext, createFakeSessionManager, createTreeSession } from "./helpers.ts"
 
 // index.ts reads trackerConfig at import time and starts a real Summarizer
 // consumer loop, so each case runs in its own TRACKER_HOME temp dir and
-// re-imports the factory fresh.
+// re-imports the factory fresh. Only the `pi` child process is faked: the
+// fake runs the real tracker_apply_summary tool against the real database.
 
 const ENV_KEYS = [
     "TRACKER_HOME",
@@ -30,7 +24,13 @@ const ENV_KEYS = [
 ] as const
 const savedEnv: Record<string, string | undefined> = {}
 
+const SUCCESS_OUTPUT = JSON.stringify({ role: "toolResult", toolName: "tracker_apply_summary", isError: false }) + "\n"
+
+type MockChild = ChildProcess & { stdout: PassThrough; stderr: PassThrough }
+type AgentScript = (child: MockChild, prompt: string) => void
+
 let tempDir: string
+let database: DatabaseSync | undefined
 
 beforeAll(() => {
     for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
@@ -45,10 +45,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-    // Drop any vi.doMock registered by a test so later loadExtension()
-    // calls import the real module (resetModules does not clear the mock
-    // registry).
-    vi.doUnmock("../src/summary.ts")
+    vi.doUnmock("node:child_process")
+    database?.close()
+    database = undefined
     for (const key of ENV_KEYS) {
         if (savedEnv[key] === undefined) delete process.env[key]
         else process.env[key] = savedEnv[key]
@@ -56,73 +55,92 @@ afterEach(() => {
     rmSync(tempDir, { recursive: true, force: true })
 })
 
-async function loadExtension() {
+/** Read the frozen values from the prompt, call the real update tool like the `pi` child would, then end the child. */
+const applyUpdate: AgentScript = (child, prompt) => {
+    queueMicrotask(async () => {
+        const { applySummaryTool } = await import("../src/tools/summary-update-tool.ts")
+        const frozen = JSON.parse(prompt.slice(prompt.indexOf("\n\n") + 2)) as {
+            sessionId: string
+            taskTitle: string
+            expectedRevision: number
+            lastSummarizedEntryId: string
+            endEntryId: string
+        }
+        try {
+            await applySummaryTool().execute(
+                "t1",
+                {
+                    sessionId: frozen.sessionId,
+                    taskTitle: frozen.taskTitle,
+                    expectedRevision: frozen.expectedRevision,
+                    lastSummarizedEntryId: frozen.lastSummarizedEntryId,
+                    endEntryId: frozen.endEntryId,
+                    shouldUpdateTask: false,
+                    decisionReason: "test",
+                    proposedPatch: {},
+                },
+                undefined,
+            )
+            child.stdout.emit("data", Buffer.from(SUCCESS_OUTPUT))
+            child.emit("close", 0, null)
+        } catch {
+            child.emit("close", 1, null)
+        }
+    })
+}
+
+const failAgent: AgentScript = (child) => queueMicrotask(() => child.emit("close", 1, null))
+const hangAgent: AgentScript = () => {}
+
+async function loadExtension(...scripts: AgentScript[]) {
+    const children: MockChild[] = []
+    const spawn = vi.fn((_command: string, args: string[], _options: unknown) => {
+        const child = new EventEmitter() as MockChild
+        Object.assign(child, {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: vi.fn(() => queueMicrotask(() => child.emit("close", null, "SIGTERM"))),
+        })
+        children.push(child)
+        ;(scripts[children.length - 1] ?? hangAgent)(child, args.at(-1)!)
+        return child as ChildProcess
+    })
+    vi.doMock("node:child_process", () => ({ spawn }))
     vi.resetModules()
-    return (await import("../index.ts")).default
+    const factory = (await import("../index.ts")).default
+    const fakeApi = createFakeApi()
+    factory(fakeApi.api)
+    return { fakeApi, spawn, children }
 }
 
-/** A settled branch with an increment past the baseline. */
-function settledBranch() {
-    return [...branchFixture("q1", "a1"), assistantEntry("final answer")]
+/** A real session bound to a task, with one completed turn after the bound baseline. */
+function seedBoundSession() {
+    database = openDatabase(join(tempDir, "tracker.db"))
+    const taskManager = new TaskManager(database)
+    const tree = createTreeSession()
+    const baseline = tree.user("start")
+    taskManager.createTask({ title: "deploy-api", goal: "ship it" })
+    taskManager.bindTask(
+        { sessionId: tree.session.getSessionId(), title: "deploy-api" },
+        { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: baseline },
+    )
+    tree.assistant("first answer")
+    const watermark = () => taskManager.getActiveBinding(tree.session.getSessionId())!.lastSummarizedEntryId
+    return { ...tree, baseline, watermark, leaf: () => tree.session.getLeafId()! }
 }
 
-/**
- * Replace the real Summarizer with a fake that delegates each job to `run`
- * instead of spawning a `pi` child (~5s LLM round trip). The real child
- * races the quit fast-lane's child on the same watermark and can exceed the
- * 10s test timeout, so jobs are observed through the fake instead.
- */
-function mockSummarizer(run: (job: SummaryJob) => void | Promise<void>, onStop?: () => void) {
-    vi.doMock("../src/summary.ts", () => ({
-        Summarizer: class {
-            private readonly queue: JobQueue
-            private readonly taskManager: TaskManager
-            private consumer: Promise<void> | undefined
-
-            constructor(options: { jobQueue: JobQueue; taskManager: TaskManager }) {
-                this.queue = options.jobQueue
-                this.taskManager = options.taskManager
-            }
-
-            start(): void {
-                this.consumer = this.consume()
-            }
-
-            async runSummaryAgent(job: SummaryJob): Promise<void> {
-                await run(job)
-            }
-
-            async stopAndWait(): Promise<void> {
-                onStop?.()
-                this.queue.close()
-                await this.consumer
-            }
-
-            private async consume(): Promise<void> {
-                while (true) {
-                    const job = await this.queue.dequeue()
-                    if (job === undefined) return
-                    let success = false
-                    try {
-                        const preparedJob = prepareSummaryJob(this.taskManager, job)
-                        if (preparedJob !== undefined) await run(preparedJob)
-                        success = true
-                    } catch {
-                        success = false
-                    } finally {
-                        this.queue.complete(job, success)
-                    }
-                }
-            }
-        },
-    }))
+function uiContext(session: ReturnType<typeof createTreeSession>["session"]) {
+    const ctx = createFakeContext(session, { hasUI: true })
+    ctx.ui.notify = vi.fn()
+    return ctx
 }
 
 describe("tracker extension factory", () => {
     it("throws on invalid config and notifies the user via session_start", async () => {
         process.env.TURNS_THRESHOLD = "not-a-number"
+        vi.resetModules()
+        const factory = (await import("../index.ts")).default
         const fakeApi = createFakeApi()
-        const factory = await loadExtension()
 
         expect(() => factory(fakeApi.api)).toThrow("Invalid tracker configuration")
 
@@ -133,151 +151,186 @@ describe("tracker extension factory", () => {
     })
 
     it("registers the full event, command, and tool surface", async () => {
-        const fakeApi = createFakeApi()
-        const factory = await loadExtension()
-        factory(fakeApi.api)
+        const { fakeApi } = await loadExtension()
 
         expect([...fakeApi.handlers.keys()].sort()).toEqual(
-            [
-                "agent_settled",
-                "agent_start",
-                "session_before_fork",
-                "session_before_switch",
-                "session_before_tree",
-                "session_shutdown",
-                "session_start",
-            ].sort(),
+            ["agent_settled", "agent_start", "session_before_tree", "session_shutdown", "session_start"].sort(),
         )
         expect([...fakeApi.commands.keys()]).toEqual(["tasks"])
         expect([...fakeApi.tools.keys()].sort()).toEqual(["tracker_bind_task", "tracker_create_task"])
     })
+})
 
-    it('flushes with reason "fork" when session_before_fork fires', async () => {
-        const summaryJobs: SummaryJob[] = []
-        mockSummarizer((job) => {
-            summaryJobs.push(job)
-        })
-        const fakeApi = createFakeApi()
-        const factory = await loadExtension()
-        factory(fakeApi.api)
+describe("turn trigger", () => {
+    it("summarizes a completed turn through the queue and advances the watermark", async () => {
+        const { fakeApi, spawn } = await loadExtension(applyUpdate)
+        const { session, watermark, leaf } = seedBoundSession()
 
-        // Seed a bound session directly in the extension's own database.
-        const db = new DatabaseSync(join(tempDir, "tracker.db"))
-        try {
-            initSchema(db)
-            const taskManager = new TaskManager(db)
-            taskManager.createTask({ title: "deploy-api" })
-            const branch = settledBranch()
-            taskManager.bindTask(
-                { sessionId: "session-1", title: "deploy-api" },
-                { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: branch[0]!.id },
-            )
+        await fakeApi.emit("agent_settled", createFakeContext(session))
 
-            await fakeApi.emit(
-                "session_before_fork",
-                createFakeContext(createFakeSessionManager({ sessionFile: "/sessions/s1.jsonl", branch })),
-            )
-
-            // Shut down on an unbound session: the quit fast-lane is a no-op
-            // and stopAndWait only closes the queue, so nothing but the fork
-            // job can reach summaryJobs.
-            await fakeApi.emit(
-                "session_shutdown",
-                createFakeContext(
-                    createFakeSessionManager({ sessionId: "session-2", sessionFile: "/sessions/s2.jsonl" }),
-                ),
-            )
-
-            expect(summaryJobs).toHaveLength(1)
-            expect(summaryJobs[0]!.summaryReason).toBe("fork")
-            expect(summaryJobs[0]!.endEntryId).toBe(branch.at(-1)!.id)
-        } finally {
-            db.close()
-        }
-    })
-
-    it("cancels tree navigation when the tree summary fails", async () => {
-        mockSummarizer(async (job) => {
-            if (job.summaryReason === "tree") throw new Error("summary failed")
-        })
-        const fakeApi = createFakeApi()
-        const factory = await loadExtension()
-        factory(fakeApi.api)
-
-        const db = new DatabaseSync(join(tempDir, "tracker.db"))
-        try {
-            initSchema(db)
-            const taskManager = new TaskManager(db)
-            taskManager.createTask({ title: "deploy-api" })
-            const branch = settledBranch()
-            taskManager.bindTask(
-                { sessionId: "session-1", title: "deploy-api" },
-                { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: branch[0]!.id },
-            )
-
-            await expect(
-                fakeApi.emit(
-                    "session_before_tree",
-                    createFakeContext(createFakeSessionManager({ sessionFile: "/sessions/s1.jsonl", branch })),
-                ),
-            ).resolves.toEqual([{ cancel: true }])
-        } finally {
-            db.close()
-        }
-    })
-
-    it("drains the queue and stops the summarizer on session_shutdown", async () => {
-        // Seed a bound session directly in the extension's own database.
-        const db = new DatabaseSync(join(tempDir, "tracker.db"))
-        try {
-            initSchema(db)
-            const taskManager = new TaskManager(db)
-            taskManager.createTask({ title: "deploy-api" })
-            const branch = settledBranch()
-            taskManager.bindTask(
-                { sessionId: "session-1", title: "deploy-api" },
-                { sessionFile: "/sessions/s1.jsonl", cwd: "/tmp", bindingBaselineEntryId: branch[0]!.id },
-            )
-
-            // The fake defers the DB write like a real child process, so
-            // this only passes if the shutdown handler awaits the quit
-            // flush before draining (docs/issues/shutdown-flush-does-not-drain.md).
-            const calls: string[] = []
-            mockSummarizer(
-                async (job) => {
-                    calls.push(`run:${job.summaryReason}`)
-                    await new Promise((resolve) => setImmediate(resolve))
-                    taskManager.applySummaryAndAdvanceWatermark({
-                        sessionId: job.sessionId,
-                        title: job.taskTitle,
-                        expectedRevision: job.expectedRevision!,
-                        expectedLastSummarizedEntryId: job.lastSummarizedEntryId ?? "",
-                        endEntryId: job.endEntryId,
-                        shouldUpdateTask: false,
-                        patch: {},
-                    })
-                },
-                () => {
-                    calls.push("stopAndWait")
-                },
-            )
-            const fakeApi = createFakeApi()
-            const factory = await loadExtension()
-            factory(fakeApi.api)
-
-            await fakeApi.emit(
-                "session_shutdown",
-                createFakeContext(createFakeSessionManager({ sessionFile: "/sessions/s1.jsonl", branch })),
-            )
-
-            expect(calls).toEqual(["stopAndWait", "run:quit"])
-            const binding = taskManager.getActiveBinding("session-1")
-            expect(binding).toBeDefined()
-            expect(binding!.lastSummarizedEntryId).toBe(branch.at(-1)!.id)
-        } finally {
-            db.close()
-        }
+        await vi.waitFor(() => expect(watermark()).toBe(leaf()))
+        expect(spawn).toHaveBeenCalledTimes(1)
     })
 })
 
-void userEntry
+describe("session_before_tree", () => {
+    it("lets the navigation proceed once the old branch is summarized", async () => {
+        const { fakeApi, spawn } = await loadExtension(applyUpdate)
+        const { session, watermark, leaf } = seedBoundSession()
+        const ctx = uiContext(session)
+
+        await expect(
+            fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
+        ).resolves.toEqual([undefined])
+
+        expect(watermark()).toBe(leaf())
+        expect(spawn).toHaveBeenCalledTimes(1)
+        expect(ctx.ui.notify).not.toHaveBeenCalled()
+    })
+
+    it("lets the navigation proceed without a summary when the session has no task", async () => {
+        const { fakeApi, spawn } = await loadExtension()
+        const tree = createTreeSession()
+        tree.user("start")
+
+        await expect(
+            fakeApi.emit("session_before_tree", createFakeContext(tree.session), {
+                signal: new AbortController().signal,
+            }),
+        ).resolves.toEqual([undefined])
+        expect(spawn).not.toHaveBeenCalled()
+    })
+
+    it("cancels the navigation and tells the user when the summary fails", async () => {
+        const { fakeApi } = await loadExtension(failAgent)
+        const { session, watermark, baseline } = seedBoundSession()
+        const ctx = uiContext(session)
+
+        await expect(
+            fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
+        ).resolves.toEqual([{ cancel: true }])
+
+        expect(watermark()).toBe(baseline)
+        expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("the task summary failed"), "warning")
+    })
+
+    it("cancels the navigation without a notification when there is no UI", async () => {
+        const { fakeApi } = await loadExtension(failAgent)
+        const { session } = seedBoundSession()
+        // The headless context has no notify function, so a call would throw.
+        const ctx = createFakeContext(session)
+
+        await expect(
+            fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
+        ).resolves.toEqual([{ cancel: true }])
+    })
+
+    it("cancels the navigation and tells the user when the summary takes too long", async () => {
+        process.env.SUMMARY_TIMEOUT_MS = "50"
+        const { fakeApi, children } = await loadExtension(hangAgent)
+        const { session } = seedBoundSession()
+        const ctx = uiContext(session)
+
+        await expect(
+            fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
+        ).resolves.toEqual([{ cancel: true }])
+
+        expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("did not finish in time"), "warning")
+        children[0]!.emit("close", 1, null)
+    })
+
+    it("cancels the navigation quietly when the user aborts the wait", async () => {
+        const { fakeApi, children } = await loadExtension(hangAgent)
+        const { session } = seedBoundSession()
+        const ctx = uiContext(session)
+        const controller = new AbortController()
+
+        const result = fakeApi.emit("session_before_tree", ctx, { signal: controller.signal })
+        await vi.waitFor(() => expect(children).toHaveLength(1))
+        controller.abort()
+
+        await expect(result).resolves.toEqual([{ cancel: true }])
+        expect(ctx.ui.notify).not.toHaveBeenCalled()
+        children[0]!.emit("close", 1, null)
+    })
+})
+
+describe("session_shutdown", () => {
+    it.each([
+        ["quit", "quit"],
+        ["reload", "quit"],
+        ["new", "switch"],
+        ["resume", "switch"],
+        ["fork", "fork"],
+    ] as const)(
+        "runs the final summary for a %s shutdown as a %s job within the deadline",
+        async (reason, expected) => {
+            const { fakeApi, spawn } = await loadExtension(applyUpdate)
+            const { Tracker } = await import("../src/tracker.ts")
+            const finalRun = vi.spyOn(Tracker.prototype, "flushOnShutdown")
+            const { session, watermark, leaf } = seedBoundSession()
+
+            await fakeApi.emit("session_shutdown", createFakeContext(session), { reason })
+
+            expect(finalRun).toHaveBeenCalledTimes(1)
+            const [, summaryReason, timeoutMs] = finalRun.mock.calls[0]!
+            expect(summaryReason).toBe(expected)
+            expect(timeoutMs).toBeGreaterThan(0)
+            expect(timeoutMs).toBeLessThanOrEqual(1000)
+            expect(spawn).toHaveBeenCalledTimes(1)
+            expect(watermark()).toBe(leaf())
+        },
+    )
+
+    it("stops the tracker timer", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+        try {
+            const { fakeApi } = await loadExtension(applyUpdate)
+            const { session } = seedBoundSession()
+            const ctx = createFakeContext(session)
+            await fakeApi.emit("session_start", ctx)
+            expect(vi.getTimerCount()).toBe(1)
+
+            await fakeApi.emit("session_shutdown", ctx, { reason: "quit" })
+
+            expect(vi.getTimerCount()).toBe(0)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it("waits for the running job, so the final run finds nothing left to do", async () => {
+        let release: () => void = () => {}
+        const heldUpdate: AgentScript = (child, env) => {
+            release = () => applyUpdate(child, env)
+        }
+        const { fakeApi, spawn } = await loadExtension(heldUpdate)
+        const { session, watermark, leaf } = seedBoundSession()
+        await fakeApi.emit("agent_settled", createFakeContext(session))
+        await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1))
+        const finished = vi.fn()
+
+        const shutdown = fakeApi.emit("session_shutdown", createFakeContext(session), { reason: "quit" }).then(finished)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(finished).not.toHaveBeenCalled()
+        release()
+        await shutdown
+
+        expect(spawn).toHaveBeenCalledTimes(1)
+        expect(watermark()).toBe(leaf())
+    })
+
+    it("stays within one deadline: a job that outlives it leaves no time for the final run", async () => {
+        process.env.SUMMARY_TIMEOUT_MS = "50"
+        const { fakeApi, spawn, children } = await loadExtension(hangAgent)
+        const { session, watermark, baseline } = seedBoundSession()
+        await fakeApi.emit("agent_settled", createFakeContext(session))
+        await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1))
+
+        await fakeApi.emit("session_shutdown", createFakeContext(session), { reason: "quit" })
+
+        expect(children[0]!.kill).toHaveBeenCalledWith("SIGTERM")
+        expect(spawn).toHaveBeenCalledTimes(1)
+        expect(watermark()).toBe(baseline)
+    })
+})

@@ -121,6 +121,11 @@ The summary process compares the new session entries with the task goal and
 current task state. It can update status, priority, progress, summary, next
 action, and blocker. It does not update a task for unrelated conversation.
 
+Before Pi changes the tree branch, the extension summarizes the branch you
+leave and waits for the result. If the summary fails or does not finish within
+`SUMMARY_TIMEOUT_MS`, the extension cancels the navigation and shows a
+message. Try `/tree` again after you fix the cause.
+
 A task may be bound to multiple sessions, but only one session should advance
 it at a time. Using multiple Pi processes to operate on the same session
 simultaneously is not supported.
@@ -153,7 +158,7 @@ When Pi sets `PI_CODING_AGENT_DIR`, the extension uses
 | `SUMMARIZER_PROVIDER`  |                       `openai` | Pi provider for the summary child process.                           |
 | `SUMMARIZER_MODEL`     |            `DeepSeek-V4-Flash` | Pi model for summaries.                                              |
 | `USE_GATE`             |                        `false` | Use JEV to decide whether a turn or timer increment needs a summary. |
-| `SUMMARY_TIMEOUT_MS`   |                        `60000` | Maximum shutdown wait for a summary process.                         |
+| `SUMMARY_TIMEOUT_MS`   |                        `60000` | Maximum wait for a summary at shutdown and before `/tree`.           |
 | `LOG_LEVEL`            |                         `info` | `error`, `warn`, `info`, or `debug`.                                 |
 | `LOG_DIR`              |           `$TRACKER_HOME/logs` | Log directory.                                                       |
 

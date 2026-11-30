@@ -79,9 +79,9 @@ describe("tracker_bind_task tool", () => {
             turnsThreshold: 1,
             initialIntervalMin: 30,
             maxIntervalMin: 120,
-            useGate: false,
+            treeTimeoutMs: 1000,
         })
-        const flush = tracker.flush(createFakeContext(sessionManager), "tree")
+        const flush = tracker.flushTree(createFakeContext(sessionManager))
 
         const job = await jobQueue.dequeue()
         expect(job).toBeDefined()
@@ -90,7 +90,7 @@ describe("tracker_bind_task tool", () => {
             branch.map((entry) => entry.id),
         )
         jobQueue.complete(job!, true)
-        await expect(flush).resolves.toBe(true)
+        await expect(flush).resolves.toBe("ok")
     })
 
     it("rejects an unknown task with a readable error and no side effects", async () => {

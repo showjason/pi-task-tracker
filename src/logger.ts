@@ -30,18 +30,17 @@ export type TrackerEvent =
 /** summarize event names (full lifecycle of SummaryJob) */
 export type SummaryEvent =
     // —— trigger ——
-    | "summary_triggered" // reason: turn|timer|fork|tree|switch|quit
-    | "summary_noop" // trigger produced no job (cause: no_binding|task_deleted|no_increment|watermark_off_branch)
+    | "summary_noop" // trigger produced no job (cause: no_binding|no_increment)
     // —— gate ——
     | "gate_eval_started"
     | "gate_decision" // decision: "enqueue" | "skip"
     | "gate_failed"
-    | "gate_bypassed" //（quit/fork/tree/switch）bypassed
     // —— job and queue ——
     | "summary_job_created"
     | "summary_job_enqueued"
     | "summary_job_duplicate" // endEntryId enqueued already
     | "summary_job_skipped_by_gate" // gate return skip，only update watermark
+    | "summary_tree_flush_failed" // /tree was cancelled (outcome: failed|timed_out|aborted)
     // —— agent ——
     | "summary_job_started" // consumer dequeued the job
     | "summary_agent_spawned"
@@ -52,7 +51,6 @@ export type SummaryEvent =
     | "summary_db_conflict" // CAS failed (revision/watermark mismatch)
     // —— shutdown ——
     | "summary_stop_timeout"
-    | "queue_closed"
 
 export type LogDetail = Record<string, unknown>
 type Channel = "tracker" | "summary"

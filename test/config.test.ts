@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -28,6 +28,11 @@ async function loadConfig() {
 
 beforeAll(() => {
     for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
+})
+
+// The shared test setup points LOG_DIR at a temp dir; these cases check how the default is derived.
+beforeEach(() => {
+    delete process.env.LOG_DIR
 })
 
 afterEach(() => {

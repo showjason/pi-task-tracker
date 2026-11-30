@@ -7,6 +7,7 @@ import { summaryLogger, type SummaryLogger } from "./logger.ts"
 
 const summaryUpdateToolPath = fileURLToPath(new URL("./tools/summary-update-tool.ts", import.meta.url))
 const FORCE_KILL_DELAY_MS = 5_000
+const DEFAULT_AGENT_TIMEOUT_MS = 600_000
 const MAX_DECISION_REASON_LENGTH = 8000
 const DEFAULT_SUMMARY_PROMPT = [
     "Review the frozen increment against the task goal and current summary.",
@@ -92,7 +93,13 @@ export class Summarizer {
                 const preparedJob = prepareSummaryJob(this.options.taskManager, job)
                 if (preparedJob !== undefined) {
                     childLog.info("summary_job_started", { reason: job.summaryReason })
-                    await runPreparedJob(this.options.taskManager, this, preparedJob, this.options.useGate, childLog)
+                    await runPreparedJob(
+                        this.options.taskManager,
+                        this,
+                        preparedJob,
+                        { useGate: this.options.useGate },
+                        childLog,
+                    )
                 }
                 success = true
             } catch (error) {
@@ -106,16 +113,21 @@ export class Summarizer {
         }
     }
 
-    public async runSummaryAgent(job: PreparedSummaryJob, log: SummaryLogger): Promise<void> {
+    public async runSummaryAgent(
+        job: PreparedSummaryJob,
+        log: SummaryLogger,
+        timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
+    ): Promise<void> {
+        if (timeoutMs <= 0) throw new Error("Summary deadline exceeded")
         const startedAt = Date.now()
         log.info("summary_agent_spawned", {
             provider: this.options.summarizerProvider,
             model: this.options.summarizerModel,
         })
-        await this.spawnAgent(buildSummaryPrompt(job), log, startedAt)
+        await this.spawnAgent(buildSummaryPrompt(job), timeoutMs, log, startedAt)
     }
 
-    private async spawnAgent(prompt: string, log: SummaryLogger, startedAt: number): Promise<void> {
+    private async spawnAgent(prompt: string, timeoutMs: number, log: SummaryLogger, startedAt: number): Promise<void> {
         const args = [
             "--mode",
             "json",
@@ -155,7 +167,7 @@ export class Summarizer {
                 forceKillTimeout = setTimeout(() => {
                     child.kill("SIGKILL")
                 }, FORCE_KILL_DELAY_MS)
-            }, 600000)
+            }, timeoutMs)
 
             child.stdout.on("data", (chunk: Buffer) => {
                 output += chunk.toString()
