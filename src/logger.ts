@@ -25,6 +25,7 @@ export type TrackerEvent =
     | "task_created"
     | "task_bound"
     | "task_deleted"
+    | "task_search_completed"
     | "tracker_config_invalid"
 
 /** summarize event names (full lifecycle of SummaryJob) */

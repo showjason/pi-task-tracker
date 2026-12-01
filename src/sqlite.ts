@@ -1,9 +1,9 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import type { Task, SessionBinding, TaskPatch, TaskPriority, TaskStatus } from "./type.ts"
+import type { Task, SessionBinding, TaskDetail, TaskPatch, TaskPriority, TaskSearchResult, TaskStatus } from "./type.ts"
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 export function openDatabase(dbPath: string): DatabaseSync {
     mkdirSync(dirname(dbPath), { recursive: true })
@@ -17,21 +17,45 @@ export function openDatabase(dbPath: string): DatabaseSync {
 }
 
 export function initSchema(db: DatabaseSync): void {
-    const current = getUserVersion(db)
-    if (current === SCHEMA_VERSION) return
-    if (current !== 0) {
-        throw new Error(`Unsupported database schema version ${current}; recreate the database`)
+    if (getUserVersion(db) === SCHEMA_VERSION) return
+
+    // location() is null for an in-memory database, which has nothing to back up.
+    const path = db.location()
+    if (path !== null && getUserVersion(db) === 2) {
+        backupBeforeMigration(db, path)
     }
 
-    db.exec("BEGIN")
+    db.exec("BEGIN IMMEDIATE")
     try {
-        createTables(db)
+        // Read the version again after taking the lock.
+        // Another Pi process may have finished the migration while this one waited.
+        const current = getUserVersion(db)
+        if (current === SCHEMA_VERSION) {
+            db.exec("COMMIT")
+            return
+        }
+        if (current === 0) {
+            createTables(db)
+            createTaskSearch(db)
+        } else if (current === 2) {
+            createTaskSearch(db)
+            backfillTaskSearch(db)
+        } else {
+            throw new Error(`Unsupported database schema version ${current}; recreate the database`)
+        }
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
         db.exec("COMMIT")
     } catch (err) {
         db.exec("ROLLBACK")
         throw err
     }
+}
+
+// VACUUM INTO writes a consistent snapshot, including data still in the WAL.
+// It cannot run inside a transaction, so it runs before BEGIN IMMEDIATE.
+function backupBeforeMigration(db: DatabaseSync, path: string): void {
+    const stamp = new Date().toISOString().replaceAll(":", "-")
+    db.exec(`VACUUM INTO '${path.replaceAll("'", "''")}.v2-backup-${stamp}-${process.pid}'`)
 }
 
 function getUserVersion(db: DatabaseSync): number {
@@ -73,6 +97,46 @@ function createTables(db: DatabaseSync): void {
         );     
         
     `)
+}
+
+function createTaskSearch(db: DatabaseSync): void {
+    db.exec(`
+        CREATE VIRTUAL TABLE task_search USING fts5(
+            task_title UNINDEXED,
+            title, jira_keys, goal, description, summary, next_action, blocker,
+            tokenize = 'trigram'
+        );
+        CREATE TRIGGER tasks_search_after_insert AFTER INSERT ON tasks
+        BEGIN
+            INSERT INTO task_search (task_title, title, jira_keys, goal, description, summary, next_action, blocker)
+            VALUES (NEW.title, NEW.title, NEW.jira_keys, NEW.goal, NEW.description, NEW.summary, NEW.next_action, NEW.blocker);
+        END;
+        CREATE TRIGGER tasks_search_after_update
+        AFTER UPDATE OF title, jira_keys, goal, description, summary, next_action, blocker ON tasks
+        BEGIN
+            DELETE FROM task_search WHERE task_title = OLD.title;
+            INSERT INTO task_search (task_title, title, jira_keys, goal, description, summary, next_action, blocker)
+            VALUES (NEW.title, NEW.title, NEW.jira_keys, NEW.goal, NEW.description, NEW.summary, NEW.next_action, NEW.blocker);
+        END;
+        CREATE TRIGGER tasks_search_after_delete AFTER DELETE ON tasks
+        BEGIN
+            DELETE FROM task_search WHERE task_title = OLD.title;
+        END;
+    `)
+}
+
+function backfillTaskSearch(db: DatabaseSync): void {
+    db.exec(`
+        INSERT INTO task_search (task_title, title, jira_keys, goal, description, summary, next_action, blocker)
+        SELECT title, title, jira_keys, goal, description, summary, next_action, blocker FROM tasks
+    `)
+    const counts = db
+        .prepare("SELECT (SELECT count(*) FROM tasks) AS tasks, (SELECT count(*) FROM task_search) AS indexed")
+        .get() as { tasks: number; indexed: number }
+    if (counts.tasks !== counts.indexed) {
+        throw new Error(`Search index has ${counts.indexed} rows for ${counts.tasks} tasks`)
+    }
+    db.exec("INSERT INTO task_search (task_search) VALUES ('integrity-check')")
 }
 
 export type CreateTaskInput = Pick<Task, "title"> &
@@ -142,25 +206,31 @@ interface SessionBindingRow {
     last_summarized_entry_id: string
 }
 
-export const TASK_SEARCH_RESULT_LIMIT = 5
-
 export interface FindTasksInput {
-    /**
-     * User-provided memory or keywords.
-     * It must contain non-whitespace text.
-     */
+    /** Space-separated keywords. A task must contain every keyword that FTS5 can search. */
     query: string
 }
 
-export interface FoundTask {
-    task: Task
-    relevanceScore: number
+const TASK_SEARCH_RESULT_LIMIT = 3
+const TRIGRAM_LENGTH = 3
+const SEARCH_COLUMNS = ["title", "jira_keys", "goal", "description", "summary", "next_action", "blocker"] as const
+// One weight per task_search column, in column order.
+// task_title is UNINDEXED but still takes the first slot, so its weight is a 0.0 placeholder.
+const BM25_WEIGHTS = "0.0, 20.0, 6.0, 4.0, 2.0, 5.0, 5.0, 4.0"
+
+function splitTerms(query: string): string[] {
+    const terms = query.split(/\s+/).filter((term) => term !== "")
+    if (terms.length === 0) {
+        throw new Error("Task search query must contain at least one keyword")
+    }
+    return terms
 }
 
-export interface FindTasksResult {
-    query: string
-    tasks: readonly FoundTask[]
-}
+// Double quotes make a term a literal FTS5 phrase. A doubled quote is FTS5 escaping.
+const toFtsTerm = (term: string): string => `"${term.replaceAll('"', '""')}"`
+
+// Escape LIKE wildcards in user text. The SQL uses ESCAPE '\'.
+const escapeLike = (term: string): string => term.replace(/[\\%_]/g, "\\$&")
 
 export class TaskManager {
     private readonly db: DatabaseSync
@@ -182,6 +252,76 @@ export class TaskManager {
             .get({ title }) as unknown as TaskRow | undefined
 
         return row === undefined ? undefined : toTask(row)
+    }
+
+    getTaskDetail(title: string): TaskDetail | undefined {
+        const task = this.getTask(title)
+        return task === undefined ? undefined : { task, activeSessions: this.listActiveBindingsByTask(title) }
+    }
+
+    findTasks(input: FindTasksInput): TaskSearchResult | undefined {
+        const terms = splitTerms(input.query)
+        // Spread counts Unicode characters, not UTF-16 code units.
+        const longTerms = terms.filter((term) => [...term].length >= TRIGRAM_LENGTH)
+        // trigram cannot search terms shorter than 3 characters. LIKE runs only when no term can use FTS5.
+        const rows = longTerms.length > 0 ? this.searchWithFts(longTerms) : this.searchWithLike(terms)
+        if (rows.length === 0) return undefined
+
+        const [best, ...others] = rows.map(toTask)
+        return {
+            best: { task: best, activeSessions: this.listActiveBindingsByTask(best.title) },
+            others: others.map(({ title, status, jiraKeys }) => ({ title, status, jiraKeys })),
+        }
+    }
+
+    private searchWithFts(terms: string[]): TaskRow[] {
+        return this.db
+            .prepare(
+                `
+            SELECT tasks.*
+            FROM task_search
+            JOIN tasks ON tasks.title = task_search.task_title
+            WHERE task_search MATCH @match
+            ORDER BY bm25(task_search, ${BM25_WEIGHTS}), tasks.updated_at DESC, tasks.title ASC
+            LIMIT ${TASK_SEARCH_RESULT_LIMIT}
+        `,
+            )
+            .all({ match: terms.map(toFtsTerm).join(" AND ") }) as unknown as TaskRow[]
+    }
+
+    private searchWithLike(terms: string[]): TaskRow[] {
+        const conditions = terms.map(
+            (_, index) =>
+                `(${SEARCH_COLUMNS.map((column) => `${column} LIKE @term${index} ESCAPE '\\'`).join(" OR ")})`,
+        )
+        const parameters = Object.fromEntries(terms.map((term, index) => [`term${index}`, `%${escapeLike(term)}%`]))
+        return this.db
+            .prepare(
+                `
+            SELECT *
+            FROM tasks
+            WHERE ${conditions.join(" AND ")}
+            ORDER BY updated_at DESC, title ASC
+            LIMIT ${TASK_SEARCH_RESULT_LIMIT}
+        `,
+            )
+            .all(parameters) as unknown as TaskRow[]
+    }
+
+    private listActiveBindingsByTask(title: string): SessionBinding[] {
+        const rows = this.db
+            .prepare(
+                `
+            SELECT session_id, task_title, session_file, cwd, active, bound_at, unbound_at,
+                   binding_baseline_entry_id, last_summarized_entry_id
+            FROM session_bindings
+            WHERE task_title = @title AND active = 1
+            ORDER BY bound_at DESC
+        `,
+            )
+            .all({ title }) as unknown as SessionBindingRow[]
+
+        return rows.map(toSessionBinding)
     }
 
     getActiveBinding(sessionId: string): SessionBinding | undefined {

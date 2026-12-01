@@ -60,48 +60,14 @@ The extension checks for progress after a configured number of completed turns,
 after an idle period, and when Pi changes branches, forks, switches sessions,
 or exits. It records only changes that relate to the bound task.
 
-Use `/tasks` to review task state. It supports these shortcuts:
+## Documentation
 
-| Action | Keys |
-| --- | --- |
-| Select a task | Up / Down |
-| Open or close details | Enter |
-| Scroll details | `j` / `k` |
-| Filter by status | `1` all, `2` in progress, `3` pending, `4` todo, `5` done, `6` blocked |
-| Delete a task | `d`, then select **Delete** and press Enter |
+- [Commands and task list](doc/commands.md)
+- [Agent tools and task search](doc/tools.md)
+- [Database upgrade and recovery](doc/database-upgrade.md)
 
-You cannot delete the task bound to the current session. Deletion is permanent.
-
-## Tools
-
-Pi can call these tools while you work. In normal use, describe the task in
-natural language and let Pi select the tool.
-
-### `tracker_create_task`
-
-Creates a tracked task. The task title must be unique.
-
-| Parameter | Required | Description |
-| --- | --- | --- |
-| `title` | Yes | Unique task title |
-| `goal` | No | Definition of done |
-| `description` | No | Task context and scope |
-| `jiraKeys` | No | Related Jira issue keys, as a string array |
-| `priority` | No | `p0`, `p1`, `p2`, or `p3`; default: `p2` |
-| `dueDate` | No | Due date in `YYYY-MM-DD` format |
-
-### `tracker_bind_task`
-
-Binds the current Pi session to an existing task.
-
-| Parameter | Required | Description |
-| --- | --- | --- |
-| `title` | Yes | Title of the existing task |
-
-### `tracker_apply_summary`
-
-This is an internal tool for the isolated summary process. Do not call it
-directly.
+The database upgrades automatically to schema version 3. Older extension
+versions cannot open it. Read the upgrade guide before downgrading.
 
 ## Configuration
 

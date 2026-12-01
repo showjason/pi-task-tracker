@@ -23,6 +23,8 @@ export interface Task {
     updatedAt: string
 }
 
+export type TaskSummary = Pick<Task, "title" | "status" | "jiraKeys">
+
 export interface SessionBinding {
     sessionId: string
     taskTitle: string
@@ -33,6 +35,18 @@ export interface SessionBinding {
     unboundAt: string | null
     bindingBaselineEntryId: string
     lastSummarizedEntryId: string
+}
+
+export interface TaskDetail {
+    task: Task
+    activeSessions: SessionBinding[]
+}
+
+export interface TaskSearchResult {
+    /** The highest-ranked task. */
+    best: TaskDetail
+    /** The remaining matches in rank order. */
+    others: TaskSummary[]
 }
 
 export interface SummaryJob {
