@@ -1,7 +1,7 @@
-import type { PreparedSummaryJob, ShutdownSummaryReason, SummaryJob, SummaryReason, TreeFlushOutcome } from "./type.ts"
+import type { PreparedSummaryJob, SummaryJob, SummaryMessage, SummaryReason, TreeFlushOutcome } from "./type.ts"
 import type { TaskManager } from "./sqlite.ts"
 import type { Summarizer } from "./summary.ts"
-import { trackerLogger, summaryLogger } from "./logger.ts"
+import { trackerLogger, summaryLogger, type SummaryLogger } from "./logger.ts"
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent"
 import { gateChecker } from "./gate.ts"
 
@@ -118,9 +118,8 @@ export class Tracker {
 
     /**
      * Summarize the branch the user is leaving and wait for the result, so
-     * /tree can be cancelled when the old branch could not be recorded. A
-     * pending job is left in the queue after a timeout or abort; a retry
-     * finds the work already done.
+     * /tree can be cancelled when the old branch could not be recorded. On a
+     * timeout or abort the job is cancelled and its summary process is killed.
      */
     async flushTree(ctx: ExtensionContext, signal?: AbortSignal): Promise<TreeFlushOutcome> {
         if (signal?.aborted) return "aborted"
@@ -138,13 +137,14 @@ export class Tracker {
 
     /**
      * Run the last increment directly during session shutdown. The caller
-     * owns the deadline; a non-positive `timeoutMs` skips the agent run and
-     * leaves the increment for the next session start.
+     * owns the deadline. When `timeoutMs` is not positive, the agent run is
+     * skipped. The increment stays unsummarized until the next turn, timer,
+     * or shutdown job covers it.
      */
-    async flushOnShutdown(ctx: ExtensionContext, reason: ShutdownSummaryReason, timeoutMs: number): Promise<boolean> {
+    async flushOnShutdown(ctx: ExtensionContext, timeoutMs: number): Promise<void> {
         try {
-            const job = createSummaryJob(this.options.taskManager, ctx.sessionManager, reason)
-            if (job === undefined) return true
+            const job = createSummaryJob(this.options.taskManager, ctx.sessionManager, "shutdown")
+            if (job === undefined) return
             const log = summaryLogger.child({ sessionId: job.sessionId, endEntryId: job.endEntryId })
             const preparedJob = prepareSummaryJob(this.options.taskManager, job)
             if (preparedJob !== undefined) {
@@ -156,12 +156,8 @@ export class Tracker {
                     log,
                 )
             }
-            return true
         } catch (error) {
-            summaryLogger.error("summary_job_failed", { reason, error: String(error) })
-            return false
-        } finally {
-            this.turnCount = 0
+            summaryLogger.error("summary_job_failed", { reason: "shutdown", error: String(error) })
         }
     }
 
@@ -216,9 +212,12 @@ export class Tracker {
 
     private waitForTreeJob(job: SummaryJob, signal: AbortSignal | undefined): Promise<TreeFlushOutcome> {
         return new Promise((resolve) => {
+            const cancel = new AbortController()
+            job.signal = cancel.signal
             const finish = (outcome: TreeFlushOutcome) => {
                 clearTimeout(timer)
                 signal?.removeEventListener("abort", onAbort)
+                if (outcome === "timed_out" || outcome === "aborted") cancel.abort()
                 resolve(outcome)
             }
             const onAbort = () => finish("aborted")
@@ -314,10 +313,24 @@ export function findCommonAncestor(
     return undefined
 }
 
-export function getSummaryMessages(entries: SessionEntry[]): SessionEntry[] {
-    return entries.filter(
-        (entry) => entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant"),
-    )
+/** Keep the role and plain text of user and assistant messages. Thinking, tool calls, images and usage are dropped. */
+export function getSummaryMessages(entries: SessionEntry[]): SummaryMessage[] {
+    const messages: SummaryMessage[] = []
+    for (const entry of entries) {
+        if (entry.type !== "message") continue
+        const { message } = entry
+        if (message.role !== "user" && message.role !== "assistant") continue
+        const text = messageText(message.content)
+        if (text !== "") messages.push({ role: message.role, text })
+    }
+    return messages
+}
+
+function messageText(content: string | readonly { type: string; text?: string }[]): string {
+    if (typeof content === "string") return content
+    return content
+        .flatMap((block) => (block.type === "text" && block.text !== undefined ? [block.text] : []))
+        .join("\n")
 }
 
 export async function runPreparedJob(
@@ -325,7 +338,7 @@ export async function runPreparedJob(
     summarizer: Summarizer,
     job: PreparedSummaryJob,
     options: RunJobOptions,
-    log: ReturnType<typeof summaryLogger.child>,
+    log: SummaryLogger,
 ): Promise<void> {
     if (job.entries.length === 0) {
         advanceWatermark(taskManager, job)

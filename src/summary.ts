@@ -10,7 +10,7 @@ const FORCE_KILL_DELAY_MS = 5_000
 const DEFAULT_AGENT_TIMEOUT_MS = 600_000
 const MAX_DECISION_REASON_LENGTH = 8000
 const DEFAULT_SUMMARY_PROMPT = [
-    "Review the frozen increment against the task goal and current summary.",
+    "Review the frozen increment against the task goal and current summary. entries lists the increment as {role, text} messages in order.",
     "First determine whether the increment is directly relevant to task.goal. Only then determine whether it materially changes the task state or progress toward that goal.",
     "Ignore information unrelated to task.goal, even if it describes a technical change, blocker, next step, or finding. In that case use shouldUpdateTask false and proposedPatch {}.",
     "Update only for: material progress toward the goal, a goal-relevant technical-stack change, a goal-relevant action or blocker change, or a status or priority change of the task itself; otherwise do not update.",
@@ -87,6 +87,11 @@ export class Summarizer {
                 return
             }
 
+            if (job.signal?.aborted) {
+                this.options.jobQueue.complete(job, false)
+                continue
+            }
+
             const childLog = summaryLogger.child({ sessionId: job.sessionId, endEntryId: job.endEntryId })
             let success = false
             try {
@@ -119,15 +124,22 @@ export class Summarizer {
         timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
     ): Promise<void> {
         if (timeoutMs <= 0) throw new Error("Summary deadline exceeded")
+        if (job.signal?.aborted) throw new Error("Summary cancelled")
         const startedAt = Date.now()
         log.info("summary_agent_spawned", {
             provider: this.options.summarizerProvider,
             model: this.options.summarizerModel,
         })
-        await this.spawnAgent(buildSummaryPrompt(job), timeoutMs, log, startedAt)
+        await this.spawnAgent(buildSummaryPrompt(job), timeoutMs, job.signal, log, startedAt)
     }
 
-    private async spawnAgent(prompt: string, timeoutMs: number, log: SummaryLogger, startedAt: number): Promise<void> {
+    private async spawnAgent(
+        prompt: string,
+        timeoutMs: number,
+        signal: AbortSignal | undefined,
+        log: SummaryLogger,
+        startedAt: number,
+    ): Promise<void> {
         const args = [
             "--mode",
             "json",
@@ -160,14 +172,35 @@ export class Summarizer {
             let output = ""
             let errorOutput = ""
             let timedOut = false
+            let cancelled = false
             let forceKillTimeout: NodeJS.Timeout | undefined
-            const timeout = setTimeout(() => {
-                timedOut = true
+            const terminate = () => {
                 child.kill("SIGTERM")
-                forceKillTimeout = setTimeout(() => {
+                forceKillTimeout ??= setTimeout(() => {
                     child.kill("SIGKILL")
                 }, FORCE_KILL_DELAY_MS)
+            }
+            const onAbort = () => {
+                cancelled = true
+                terminate()
+            }
+            const timeout = setTimeout(() => {
+                timedOut = true
+                terminate()
             }, timeoutMs)
+            signal?.addEventListener("abort", onAbort, { once: true })
+            const cleanup = () => {
+                clearTimeout(timeout)
+                signal?.removeEventListener("abort", onAbort)
+                if (forceKillTimeout !== undefined) {
+                    clearTimeout(forceKillTimeout)
+                }
+                if (this.currentChild === child) {
+                    this.currentChild = undefined
+                }
+            }
+
+            if (signal?.aborted) onAbort()
 
             child.stdout.on("data", (chunk: Buffer) => {
                 output += chunk.toString()
@@ -176,29 +209,21 @@ export class Summarizer {
                 errorOutput += chunk.toString()
             })
             child.once("error", (error) => {
-                clearTimeout(timeout)
-                if (forceKillTimeout !== undefined) {
-                    clearTimeout(forceKillTimeout)
-                }
-                if (this.currentChild === child) {
-                    this.currentChild = undefined
-                }
+                cleanup()
                 reject(error)
             })
-            child.once("close", (code, signal) => {
-                clearTimeout(timeout)
-                if (forceKillTimeout !== undefined) {
-                    clearTimeout(forceKillTimeout)
-                }
-                if (this.currentChild === child) {
-                    this.currentChild = undefined
+            child.once("close", (code, exitSignal) => {
+                cleanup()
+                if (cancelled) {
+                    reject(new Error("Summary agent cancelled"))
+                    return
                 }
                 if (timedOut) {
                     reject(new Error("Summary agent timed out"))
                     return
                 }
                 if (code !== 0) {
-                    reject(new Error(`Summary agent exited with ${code ?? signal}: ${errorOutput.trim()}`))
+                    reject(new Error(`Summary agent exited with ${code ?? exitSignal}: ${errorOutput.trim()}`))
                     return
                 }
                 if (!hasSuccessfulUpdateToolResult(output)) {
@@ -216,20 +241,16 @@ export function buildSummaryPrompt(job: PreparedSummaryJob): string {
     const prompt = DEFAULT_SUMMARY_PROMPT.join("\n")
     return [
         prompt,
-        JSON.stringify(
-            {
-                sessionId: job.sessionId,
-                taskTitle: job.taskTitle,
-                goal: job.goal,
-                expectedRevision: job.expectedRevision,
-                lastSummarizedEntryId: job.lastSummarizedEntryId,
-                endEntryId: job.endEntryId,
-                currentSummary: job.currentSummary,
-                entries: job.entries,
-            },
-            null,
-            2,
-        ),
+        JSON.stringify({
+            sessionId: job.sessionId,
+            taskTitle: job.taskTitle,
+            goal: job.goal,
+            expectedRevision: job.expectedRevision,
+            lastSummarizedEntryId: job.lastSummarizedEntryId,
+            endEntryId: job.endEntryId,
+            currentSummary: job.currentSummary,
+            entries: job.entries,
+        }),
     ].join("\n\n")
 }
 

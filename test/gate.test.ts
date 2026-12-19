@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PreparedSummaryJob, SummaryReason } from "../src/type.ts"
-import { assistantEntry, createFakeSessionManager, userEntry } from "./helpers.ts"
+import { createFakeSessionManager } from "./helpers.ts"
 
 const systemOne = vi.hoisted(() => vi.fn())
 
@@ -24,7 +24,10 @@ function makeJob(summaryReason: SummaryReason): PreparedSummaryJob {
         expectedRevision: 1,
         lastSummarizedEntryId: "e0",
         currentSummary: "halfway",
-        entries: [userEntry("deploy now"), assistantEntry("deployed")],
+        entries: [
+            { role: "user", text: "deploy now" },
+            { role: "assistant", text: "deployed" },
+        ],
     }
 }
 
@@ -47,15 +50,12 @@ describe("gateChecker", () => {
         await expect(gateChecker(makeJob(reason))).resolves.toBe(false)
     })
 
-    it.each<SummaryReason>(["tree", "fork", "switch", "quit"])(
-        "approves %s jobs without asking the model",
-        async (reason) => {
-            const { gateChecker } = await import("../src/gate.ts")
+    it.each<SummaryReason>(["tree", "shutdown"])("approves %s jobs without asking the model", async (reason) => {
+        const { gateChecker } = await import("../src/gate.ts")
 
-            await expect(gateChecker(makeJob(reason))).resolves.toBe(true)
-            expect(systemOne).not.toHaveBeenCalled()
-        },
-    )
+        await expect(gateChecker(makeJob(reason))).resolves.toBe(true)
+        expect(systemOne).not.toHaveBeenCalled()
+    })
 
     it("sends the task state and the filtered messages as the gate state", async () => {
         const { gateChecker } = await import("../src/gate.ts")

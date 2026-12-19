@@ -86,9 +86,12 @@ describe("tracker_bind_task tool", () => {
         const job = await jobQueue.dequeue()
         expect(job).toBeDefined()
         expect(job!.endEntryId).toBe(branch.at(-1)!.id)
-        expect(prepareSummaryJob(harness.taskManager, job!)!.entries.map((entry) => entry.id)).toEqual(
-            branch.map((entry) => entry.id),
-        )
+        expect(prepareSummaryJob(harness.taskManager, job!)!.entries.map((message) => message.text)).toEqual([
+            "plan",
+            "work",
+            "more",
+            "done",
+        ])
         jobQueue.complete(job!, true)
         await expect(flush).resolves.toBe("ok")
     })

@@ -114,7 +114,7 @@ describe("runPreparedJob gate integration", () => {
             treeTimeoutMs: 1000,
         })
 
-        await tracker.flushOnShutdown(createFakeContext(session), "quit", 1000)
+        await tracker.flushOnShutdown(createFakeContext(session), 1000)
 
         expect(gateChecker).not.toHaveBeenCalled()
         expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)

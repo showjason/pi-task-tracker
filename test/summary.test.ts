@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import type { ChildProcess } from "node:child_process"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { type Harness, createHarness, createLogger, createTreeSession, entryText } from "./helpers.ts"
+import { type Harness, createHarness, createLogger, createTreeSession } from "./helpers.ts"
 
 type MockChildProcess = ChildProcess & { stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> }
 type ChildScript = (child: MockChildProcess) => void
@@ -99,7 +99,7 @@ describe("Summarizer", () => {
             baseline,
             submit,
             watermark: () => harness.taskManager.getActiveBinding(tree.session.getSessionId())!.lastSummarizedEntryId,
-            prepare: (reason: "quit" | "turn" = "quit") =>
+            prepare: (reason: "shutdown" | "turn" = "shutdown") =>
                 tracker.prepareSummaryJob(
                     harness.taskManager,
                     tracker.createSummaryJob(harness.taskManager, tree.session, reason)!,
@@ -139,9 +139,8 @@ describe("Summarizer", () => {
             await ctx.submit().verdict
 
             const prompt = ctx.spawn.mock.calls[0]![1].at(-1)!
-            const payload = JSON.parse(prompt.slice(prompt.indexOf("\n\n") + 2)) as {
-                entries: Parameters<typeof entryText>[0][]
-            }
+            const payloadText = prompt.slice(prompt.indexOf("\n\n") + 2)
+            const payload = JSON.parse(payloadText) as { entries: unknown[] }
             expect(payload).toMatchObject({
                 sessionId: ctx.session.getSessionId(),
                 taskTitle: "deploy-api",
@@ -151,7 +150,11 @@ describe("Summarizer", () => {
                 endEntryId: ctx.session.getLeafId(),
                 currentSummary: null,
             })
-            expect(payload.entries.map(entryText)).toEqual(["reply", "follow-up"])
+            expect(payload.entries).toEqual([
+                { role: "assistant", text: "reply" },
+                { role: "user", text: "follow-up" },
+            ])
+            expect(payloadText).toBe(JSON.stringify(payload))
         })
 
         it("reports failure for a non-zero exit and keeps serving later jobs", async () => {
@@ -192,6 +195,18 @@ describe("Summarizer", () => {
             const verdict = new Promise<boolean>((resolve) => (doomed.resolve = resolve))
             harness.taskManager.delTask({ title: "deploy-api" })
             ctx.jobQueue.enqueue(doomed)
+
+            await expect(verdict).resolves.toBe(false)
+            expect(ctx.spawn).not.toHaveBeenCalled()
+        })
+
+        it("fails a job that was aborted while it waited in the queue, without starting a child", async () => {
+            const ctx = await setup([])
+            const job = ctx.createSummaryJob(harness.taskManager, ctx.session, "tree")!
+            job.signal = AbortSignal.abort()
+            const verdict = new Promise<boolean>((resolve) => (job.resolve = resolve))
+
+            ctx.jobQueue.enqueue(job)
 
             await expect(verdict).resolves.toBe(false)
             expect(ctx.spawn).not.toHaveBeenCalled()
@@ -273,6 +288,31 @@ describe("Summarizer", () => {
             await expect(ctx.summarizer.runSummaryAgent(ctx.prepare(), createLogger(), 0)).rejects.toThrow(
                 "Summary deadline exceeded",
             )
+            expect(ctx.spawn).not.toHaveBeenCalled()
+        })
+
+        it("kills the child when the job is aborted and fails the run", async () => {
+            const ctx = await setup([hang])
+            const controller = new AbortController()
+            const prepared = { ...ctx.prepare(), signal: controller.signal }
+            const run = ctx.summarizer.runSummaryAgent(prepared, createLogger())
+            const outcome = run.then(
+                () => "resolved",
+                (error: Error) => error.message,
+            )
+
+            controller.abort()
+            expect(ctx.children[0]!.kill).toHaveBeenCalledWith("SIGTERM")
+            ctx.children[0]!.emit("close", null, "SIGTERM")
+
+            await expect(outcome).resolves.toBe("Summary agent cancelled")
+        })
+
+        it("does not start a child for a job that is already aborted", async () => {
+            const ctx = await setup([])
+            const prepared = { ...ctx.prepare(), signal: AbortSignal.abort() }
+
+            await expect(ctx.summarizer.runSummaryAgent(prepared, createLogger())).rejects.toThrow("Summary cancelled")
             expect(ctx.spawn).not.toHaveBeenCalled()
         })
 

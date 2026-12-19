@@ -1,5 +1,5 @@
-import type { ExtensionAPI, SessionShutdownEvent } from "@earendil-works/pi-coding-agent"
-import type { ShutdownSummaryReason, TreeFlushOutcome } from "./src/type.ts"
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { TreeFlushOutcome } from "./src/type.ts"
 import { getConfigWarnings, trackerConfig } from "./src/config.ts"
 import { trackerLogger } from "./src/logger.ts"
 import { TaskManager, openDatabase } from "./src/sqlite.ts"
@@ -9,17 +9,9 @@ import registerBindTaskTool from "./src/tools/bind-task.ts"
 import registerCreateTaskTool from "./src/tools/create-task.ts"
 import registerTaskListCommand from "./src/commands/tasks.ts"
 
-const SHUTDOWN_SUMMARY_REASONS: Record<SessionShutdownEvent["reason"], ShutdownSummaryReason> = {
-    quit: "quit",
-    reload: "quit",
-    new: "switch",
-    resume: "switch",
-    fork: "fork",
-}
-
-const TREE_CANCEL_MESSAGES: Record<Exclude<TreeFlushOutcome, "ok" | "aborted">, string> = {
-    failed: "Tree navigation cancelled: the task summary failed. See the tracker log, then try again.",
-    timed_out: "Tree navigation cancelled: the task summary did not finish in time. Try again later.",
+const TREE_FAILURE_REASONS: Record<Exclude<TreeFlushOutcome, "ok" | "aborted">, string> = {
+    failed: "The task summary failed. See the tracker log.",
+    timed_out: "The task summary did not finish in time.",
 }
 
 export default function (pi: ExtensionAPI) {
@@ -74,20 +66,28 @@ export default function (pi: ExtensionAPI) {
         tracker.onAgentSettled(ctx)
     })
 
+    // A broken summarizer must not block /tree for good, so the user can choose to continue.
+    // Without a UI nobody can answer, so the navigation continues.
     pi.on("session_before_tree", async (event, ctx) => {
         const outcome = await tracker.flushTree(ctx, event.signal)
         if (outcome === "ok") return
-        if (outcome !== "aborted" && ctx.hasUI) ctx.ui.notify(TREE_CANCEL_MESSAGES[outcome], "warning")
-        return { cancel: true }
+        if (outcome === "aborted") return { cancel: true }
+        if (!ctx.hasUI) return
+        const proceed = await ctx.ui.confirm(
+            "Task summary not saved",
+            `${TREE_FAILURE_REASONS[outcome]}\nThe branch you leave will not be summarized. Continue with /tree?`,
+            { signal: event.signal },
+        )
+        if (!proceed) return { cancel: true }
     })
 
     // Pi replaces the session after this event, so the last increment runs here.
     // One deadline covers both waiting for the running job and the final run.
-    pi.on("session_shutdown", async (event, ctx) => {
+    pi.on("session_shutdown", async (_event, ctx) => {
         const deadline = Date.now() + trackerConfig.summaryTimeoutMs
         tracker.shutDown()
         await summarizer.stopAndWait(trackerConfig.summaryTimeoutMs)
-        await tracker.flushOnShutdown(ctx, SHUTDOWN_SUMMARY_REASONS[event.reason], deadline - Date.now())
+        await tracker.flushOnShutdown(ctx, deadline - Date.now())
     })
 }
 

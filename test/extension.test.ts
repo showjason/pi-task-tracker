@@ -129,9 +129,9 @@ function seedBoundSession() {
     return { ...tree, baseline, watermark, leaf: () => tree.session.getLeafId()! }
 }
 
-function uiContext(session: ReturnType<typeof createTreeSession>["session"]) {
+function uiContext(session: ReturnType<typeof createTreeSession>["session"], continueAnswer = false) {
     const ctx = createFakeContext(session, { hasUI: true })
-    ctx.ui.notify = vi.fn()
+    ctx.ui.confirm = vi.fn().mockResolvedValue(continueAnswer)
     return ctx
 }
 
@@ -185,7 +185,7 @@ describe("session_before_tree", () => {
 
         expect(watermark()).toBe(leaf())
         expect(spawn).toHaveBeenCalledTimes(1)
-        expect(ctx.ui.notify).not.toHaveBeenCalled()
+        expect(ctx.ui.confirm).not.toHaveBeenCalled()
     })
 
     it("lets the navigation proceed without a summary when the session has no task", async () => {
@@ -201,48 +201,67 @@ describe("session_before_tree", () => {
         expect(spawn).not.toHaveBeenCalled()
     })
 
-    it("cancels the navigation and tells the user when the summary fails", async () => {
+    it("asks the user and cancels the navigation when the summary fails and the user declines", async () => {
         const { fakeApi } = await loadExtension(failAgent)
         const { session, watermark, baseline } = seedBoundSession()
-        const ctx = uiContext(session)
+        const ctx = uiContext(session, false)
 
         await expect(
             fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
         ).resolves.toEqual([{ cancel: true }])
 
         expect(watermark()).toBe(baseline)
-        expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("the task summary failed"), "warning")
+        expect(ctx.ui.confirm).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.stringContaining("The task summary failed"),
+            expect.anything(),
+        )
     })
 
-    it("cancels the navigation without a notification when there is no UI", async () => {
+    it("lets the navigation proceed when the summary fails and the user continues", async () => {
+        const { fakeApi } = await loadExtension(failAgent)
+        const { session, watermark, baseline } = seedBoundSession()
+
+        await expect(
+            fakeApi.emit("session_before_tree", uiContext(session, true), { signal: new AbortController().signal }),
+        ).resolves.toEqual([undefined])
+
+        expect(watermark()).toBe(baseline)
+    })
+
+    it("lets the navigation proceed when the summary fails and there is no UI", async () => {
         const { fakeApi } = await loadExtension(failAgent)
         const { session } = seedBoundSession()
-        // The headless context has no notify function, so a call would throw.
+        // The headless context has no confirm function, so a call would throw.
         const ctx = createFakeContext(session)
 
         await expect(
             fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
-        ).resolves.toEqual([{ cancel: true }])
+        ).resolves.toEqual([undefined])
     })
 
-    it("cancels the navigation and tells the user when the summary takes too long", async () => {
+    it("kills the summary process and asks the user when the summary takes too long", async () => {
         process.env.SUMMARY_TIMEOUT_MS = "50"
         const { fakeApi, children } = await loadExtension(hangAgent)
         const { session } = seedBoundSession()
-        const ctx = uiContext(session)
+        const ctx = uiContext(session, false)
 
         await expect(
             fakeApi.emit("session_before_tree", ctx, { signal: new AbortController().signal }),
         ).resolves.toEqual([{ cancel: true }])
 
-        expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("did not finish in time"), "warning")
-        children[0]!.emit("close", 1, null)
+        expect(ctx.ui.confirm).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.stringContaining("did not finish in time"),
+            expect.anything(),
+        )
+        expect(children[0]!.kill).toHaveBeenCalledWith("SIGTERM")
     })
 
-    it("cancels the navigation quietly when the user aborts the wait", async () => {
+    it("kills the summary process and cancels quietly when the user aborts the wait", async () => {
         const { fakeApi, children } = await loadExtension(hangAgent)
         const { session } = seedBoundSession()
-        const ctx = uiContext(session)
+        const ctx = uiContext(session, true)
         const controller = new AbortController()
 
         const result = fakeApi.emit("session_before_tree", ctx, { signal: controller.signal })
@@ -250,21 +269,15 @@ describe("session_before_tree", () => {
         controller.abort()
 
         await expect(result).resolves.toEqual([{ cancel: true }])
-        expect(ctx.ui.notify).not.toHaveBeenCalled()
-        children[0]!.emit("close", 1, null)
+        expect(ctx.ui.confirm).not.toHaveBeenCalled()
+        expect(children[0]!.kill).toHaveBeenCalledWith("SIGTERM")
     })
 })
 
 describe("session_shutdown", () => {
-    it.each([
-        ["quit", "quit"],
-        ["reload", "quit"],
-        ["new", "switch"],
-        ["resume", "switch"],
-        ["fork", "fork"],
-    ] as const)(
-        "runs the final summary for a %s shutdown as a %s job within the deadline",
-        async (reason, expected) => {
+    it.each(["quit", "reload", "new", "resume", "fork"] as const)(
+        "runs the final summary for a %s shutdown within the deadline",
+        async (reason) => {
             const { fakeApi, spawn } = await loadExtension(applyUpdate)
             const { Tracker } = await import("../src/tracker.ts")
             const finalRun = vi.spyOn(Tracker.prototype, "flushOnShutdown")
@@ -273,8 +286,7 @@ describe("session_shutdown", () => {
             await fakeApi.emit("session_shutdown", createFakeContext(session), { reason })
 
             expect(finalRun).toHaveBeenCalledTimes(1)
-            const [, summaryReason, timeoutMs] = finalRun.mock.calls[0]!
-            expect(summaryReason).toBe(expected)
+            const [, timeoutMs] = finalRun.mock.calls[0]!
             expect(timeoutMs).toBeGreaterThan(0)
             expect(timeoutMs).toBeLessThanOrEqual(1000)
             expect(spawn).toHaveBeenCalledTimes(1)

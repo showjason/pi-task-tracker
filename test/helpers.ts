@@ -187,15 +187,6 @@ export function createTreeSession() {
     }
 }
 
-/** Text of a user/assistant entry, for readable increment assertions. */
-export function entryText(entry: SessionEntry): string {
-    if (entry.type !== "message" || !("content" in entry.message)) return entry.type
-    const content = entry.message.content
-    if (typeof content === "string") return content
-    const first = content[0]
-    return first !== undefined && first.type === "text" ? first.text : ""
-}
-
 // ---------------------------------------------------------------------------
 // Session entry fixtures (pi style: assistantMsg/userMsg constructors)
 // ---------------------------------------------------------------------------

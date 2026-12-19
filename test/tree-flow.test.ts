@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import { Summarizer } from "../src/summary.ts"
 import { JobQueue, Tracker } from "../src/tracker.ts"
-import { type Harness, createFakeContext, createHarness, createTreeSession, entryText } from "./helpers.ts"
+import { type Harness, createFakeContext, createHarness, createTreeSession } from "./helpers.ts"
 
 // Drives the real Tracker, JobQueue and Summarizer consumer over a real Pi
 // session tree. Only the `pi` child process is replaced: the stand-in records
@@ -27,7 +27,7 @@ describe("/tree summary flow", () => {
         })
         received = []
         agent = vi.spyOn(summarizer, "runSummaryAgent").mockImplementation(async (job) => {
-            received.push(job.entries.map(entryText))
+            received.push(job.entries.map((message) => message.text))
             const applied = harness.taskManager.applySummaryAndAdvanceWatermark({
                 sessionId: job.sessionId,
                 title: job.taskTitle,

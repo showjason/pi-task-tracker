@@ -1,10 +1,10 @@
-import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent"
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent"
 
 export type TaskStatus = "pending" | "in_progress" | "done" | "todo" | "blocked"
 export type TaskPriority = "p0" | "p1" | "p2" | "p3"
 export type TaskPatch = Partial<Pick<Task, "status" | "priority" | "progress" | "summary" | "nextAction" | "blocker">>
 
-export type SummaryReason = "turn" | "timer" | "fork" | "tree" | "switch" | "quit"
+export type SummaryReason = "turn" | "timer" | "tree" | "shutdown"
 
 export interface Task {
     jiraKeys: string[]
@@ -42,6 +42,14 @@ export interface SummaryJob {
     endEntryId: string
     session: Pick<ExtensionContext["sessionManager"], "getEntry">
     resolve?: (success: boolean) => void
+    /** Aborts the job; a running summary process is killed. */
+    signal?: AbortSignal
+}
+
+/** Plain text of one user or assistant message. */
+export interface SummaryMessage {
+    role: "user" | "assistant"
+    text: string
 }
 
 export interface PreparedSummaryJob extends SummaryJob {
@@ -51,10 +59,7 @@ export interface PreparedSummaryJob extends SummaryJob {
     expectedRevision: number
     lastSummarizedEntryId: string
     currentSummary: string | null
-    entries: SessionEntry[]
+    entries: SummaryMessage[]
 }
-
-/** Reasons that run directly during session shutdown instead of through the queue. */
-export type ShutdownSummaryReason = Extract<SummaryReason, "fork" | "switch" | "quit">
 
 export type TreeFlushOutcome = "ok" | "failed" | "timed_out" | "aborted"

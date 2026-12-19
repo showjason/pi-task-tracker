@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
     createSummaryJob,
     getSummaryIncrement,
+    getSummaryMessages,
     JobQueue,
     prepareSummaryJob,
     runPreparedJob,
@@ -19,7 +20,6 @@ import {
     createHarness,
     createLogger,
     createTreeSession,
-    entryText,
     userEntry,
 } from "./helpers.ts"
 
@@ -185,6 +185,66 @@ describe("JobQueue", () => {
     })
 })
 
+describe("getSummaryMessages", () => {
+    it("keeps only the role and the text of user and assistant messages", () => {
+        const { session, user, assistant } = createTreeSession()
+        user("question")
+        session.appendMessage({
+            role: "assistant",
+            content: [
+                { type: "thinking", thinking: "secret reasoning", thinkingSignature: "sig" },
+                { type: "text", text: "first part" },
+                { type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls -la" } },
+                { type: "text", text: "second part" },
+            ],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "test",
+            usage: {
+                input: 1,
+                output: 1,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 2,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+        })
+        assistant("done")
+
+        const messages = getSummaryMessages(session.getBranch())
+
+        expect(messages).toEqual([
+            { role: "user", text: "question" },
+            { role: "assistant", text: "first part\nsecond part" },
+            { role: "assistant", text: "done" },
+        ])
+        expect(JSON.stringify(messages)).not.toMatch(/secret reasoning|ls -la|usage|sig/)
+    })
+
+    it("drops messages without text, other roles and non-message entries", () => {
+        const { session, user } = createTreeSession()
+        user("question")
+        session.appendMessage({
+            role: "user",
+            content: [{ type: "image", data: "abc", mimeType: "image/png" }],
+            timestamp: Date.now(),
+        })
+        session.appendMessage({
+            role: "toolResult",
+            toolCallId: "t1",
+            toolName: "bash",
+            content: [{ type: "text", text: "tool output" }],
+            isError: false,
+            timestamp: Date.now(),
+        })
+        session.appendCustomEntry("note", {})
+
+        expect(getSummaryMessages(session.getBranch())).toEqual([{ role: "user", text: "question" }])
+    })
+})
+
 describe("increment calculation", () => {
     function chain(...edges: Array<[id: string, parentId: string | null]>) {
         const entries = edges.map(([id, parentId]) => ({ ...userEntry(id), id, parentId }) as SessionEntry)
@@ -329,7 +389,7 @@ describe("summary job lifecycle", () => {
                 lastSummarizedEntryId: baseline,
                 currentSummary: null,
             })
-            expect(prepared.entries.map(entryText)).toEqual(["reply", "follow-up"])
+            expect(prepared.entries.map((message) => message.text)).toEqual(["reply", "follow-up"])
         })
 
         it("reads the watermark at consume time, not at job creation time", () => {
@@ -344,7 +404,7 @@ describe("summary job lifecycle", () => {
             const prepared = prepareSummaryJob(harness.taskManager, job)!
 
             expect(prepared.lastSummarizedEntryId).toBe(middle)
-            expect(prepared.entries.map(entryText)).toEqual(["follow-up"])
+            expect(prepared.entries.map((message) => message.text)).toEqual(["follow-up"])
         })
 
         it("returns undefined when an earlier job already covered the boundary", () => {
@@ -430,7 +490,7 @@ describe("summary job lifecycle", () => {
             user("more")
             const prepared = prepareSummaryJob(
                 harness.taskManager,
-                createSummaryJob(harness.taskManager, session, "quit")!,
+                createSummaryJob(harness.taskManager, session, "shutdown")!,
             )!
             const summarizer = { runSummaryAgent: vi.fn() }
             const log = createLogger()
@@ -588,7 +648,7 @@ describe("Tracker", () => {
             const job = await jobQueue.dequeue()
             expect(job).toBeDefined()
             const prepared = prepareSummaryJob(harness.taskManager, job!)!
-            expect(prepared.entries.map(entryText)).toEqual(["other idea", "other answer"])
+            expect(prepared.entries.map((message) => message.text)).toEqual(["other idea", "other answer"])
         })
 
         it("does not throw when the summary job cannot be created", async () => {
@@ -740,6 +800,7 @@ describe("Tracker", () => {
             await flush
 
             expect(settled).toHaveBeenCalledWith("ok")
+            expect(job!.signal?.aborted).toBe(false)
         })
 
         it("reports a failed job so the navigation can be cancelled", async () => {
@@ -783,6 +844,7 @@ describe("Tracker", () => {
                 await vi.advanceTimersByTimeAsync(1)
 
                 await expect(flush).resolves.toBe("timed_out")
+                expect(job!.signal?.aborted).toBe(true)
                 expect(() => jobQueue.complete(job!, true)).not.toThrow()
             } finally {
                 vi.useRealTimers()
@@ -795,10 +857,11 @@ describe("Tracker", () => {
             const controller = new AbortController()
 
             const flush = tracker.flushTree(ctx, controller.signal)
-            await jobQueue.dequeue()
+            const job = await jobQueue.dequeue()
             controller.abort()
 
             await expect(flush).resolves.toBe("aborted")
+            expect(job!.signal?.aborted).toBe(true)
         })
 
         it("does not queue anything when the signal is already aborted", async () => {
@@ -833,11 +896,11 @@ describe("Tracker", () => {
             const tracker = buildTracker()
             const { ctx, session } = seedTreeSession()
 
-            await expect(tracker.flushOnShutdown(ctx, "fork", 4_000)).resolves.toBe(true)
+            await tracker.flushOnShutdown(ctx, 4_000)
 
             expect(summarizer.runSummaryAgent).toHaveBeenCalledTimes(1)
             const [job, , timeoutMs] = summarizer.runSummaryAgent.mock.calls[0]!
-            expect(job).toMatchObject({ summaryReason: "fork", endEntryId: session.getLeafId() })
+            expect(job).toMatchObject({ summaryReason: "shutdown", endEntryId: session.getLeafId() })
             expect(timeoutMs).toBe(4_000)
             await expectNoJob(jobQueue)
         })
@@ -848,29 +911,19 @@ describe("Tracker", () => {
             const leaf = user("start")
             const ctx = createFakeContext(session)
 
-            await expect(tracker.flushOnShutdown(ctx, "quit", 1_000)).resolves.toBe(true)
+            await tracker.flushOnShutdown(ctx, 1_000)
             bindTask(harness, session.getSessionId(), leaf)
-            await expect(tracker.flushOnShutdown(ctx, "quit", 1_000)).resolves.toBe(true)
+            await tracker.flushOnShutdown(ctx, 1_000)
 
             expect(summarizer.runSummaryAgent).not.toHaveBeenCalled()
         })
 
-        it("reports failure instead of throwing when the agent fails", async () => {
+        it("does not throw when the agent fails", async () => {
             const tracker = buildTracker()
             const { ctx } = seedTreeSession()
             summarizer.runSummaryAgent.mockRejectedValue(new Error("agent crashed"))
 
-            await expect(tracker.flushOnShutdown(ctx, "quit", 1_000)).resolves.toBe(false)
-        })
-
-        it("reports failure instead of throwing when the increment cannot be computed", async () => {
-            const tracker = buildTracker()
-            const { session, user } = createTreeSession()
-            user("start")
-            bindTask(harness, session.getSessionId(), "entry-from-nowhere")
-
-            await expect(tracker.flushOnShutdown(createFakeContext(session), "quit", 1_000)).resolves.toBe(false)
-            expect(summarizer.runSummaryAgent).not.toHaveBeenCalled()
+            await expect(tracker.flushOnShutdown(ctx, 1_000)).resolves.toBeUndefined()
         })
     })
 

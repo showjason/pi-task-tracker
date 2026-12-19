@@ -123,8 +123,11 @@ action, and blocker. It does not update a task for unrelated conversation.
 
 Before Pi changes the tree branch, the extension summarizes the branch you
 leave and waits for the result. If the summary fails or does not finish within
-`SUMMARY_TIMEOUT_MS`, the extension cancels the navigation and shows a
-message. Try `/tree` again after you fix the cause.
+`SUMMARY_TIMEOUT_MS`, the extension stops the summary process and asks if you
+want to continue. If you answer no, Pi stays on the current branch. If you
+answer yes, Pi changes the branch and the branch you leave is not summarized.
+Without a UI, Pi changes the branch. Press Escape to cancel the navigation at
+any time. The extension then stops the summary process too.
 
 A task may be bound to multiple sessions, but only one session should advance
 it at a time. Using multiple Pi processes to operate on the same session
@@ -135,6 +138,10 @@ simultaneously is not supported.
 For each summary job, the extension starts a separate, non-interactive `pi`
 process. The child runs only `tracker_apply_summary`; it cannot use
 extensions or Pi built-in tools.
+
+The child receives only the role and the plain text of each new user and
+assistant message. It does not receive thinking, tool calls, images, or usage
+data. Messages without text are dropped.
 
 The child inherits the Pi process environment. It reuses Pi's configured
 provider definitions, model definitions, and login credentials. The
