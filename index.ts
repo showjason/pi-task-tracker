@@ -6,6 +6,8 @@ import { Summarizer } from "./src/summary.ts"
 import { JobQueue, Tracker } from "./src/tracker.ts"
 import registerBindTaskTool from "./src/tools/bind-task.ts"
 import registerCreateTaskTool from "./src/tools/create-task.ts"
+import registerFindTasksTool from "./src/tools/find-tasks.ts"
+import registerGetTaskTool from "./src/tools/get-task.ts"
 import registerTaskListCommand from "./src/commands/tasks.ts"
 
 export default function (pi: ExtensionAPI) {
@@ -26,6 +28,8 @@ export default function (pi: ExtensionAPI) {
     // Register task management tools for the main-session LLM
     registerCreateTaskTool(pi, taskManager)
     registerBindTaskTool(pi, taskManager)
+    registerFindTasksTool(pi, taskManager)
+    registerGetTaskTool(pi, taskManager)
 
     // Start the tracker
     const jobQueue = new JobQueue()

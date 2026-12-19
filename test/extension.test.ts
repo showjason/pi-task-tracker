@@ -139,7 +139,12 @@ describe("tracker extension factory", () => {
             ].sort(),
         )
         expect([...fakeApi.commands.keys()]).toEqual(["tasks"])
-        expect([...fakeApi.tools.keys()].sort()).toEqual(["tracker_bind_task", "tracker_create_task"])
+        expect([...fakeApi.tools.keys()].sort()).toEqual([
+            "tracker_bind_task",
+            "tracker_create_task",
+            "tracker_find_tasks",
+            "tracker_get_task",
+        ])
     })
 
     it('flushes with reason "fork" when session_before_fork fires', async () => {
